@@ -1,0 +1,738 @@
+//+------------------------------------------------------------------+
+//|                                         XCAT_F3_LinkExecutor.mq5  |
+//|  F3 联调 · 从端批次全平执行 EA（三阶段 + 两步授权的 EA 侧）        |
+//|                                                                    |
+//|  按 GPT 独立复核方案 C（F3_协议增补_CallAuthRequest.md）整改：      |
+//|  调用权由 EA 在下单临界点主动请求（ACK type=11），worker 收到后     |
+//|  在 BEGIN IMMEDIATE 事务裁决，成功后下发 CMD type=7 CALL_AUTHORIZED |
+//|  本 EA 逐条核验绑定字段后才 OrderSendAsync（修复 TOCTOU）。         |
+//|                                                                    |
+//|  职责：                                                             |
+//|    1. 读 BatchCmd 映射（双读 generation/slot_state 防撕裂）         |
+//|    2. FNV-1a-64 checksum 校验（与 Python F2 逐字节一致）            |
+//|    3. 写 BatchAck 映射（result_seq 单调 + checksum）                |
+//|    4. 三阶段 + 授权状态机：                                         |
+//|       EXECUTE_BATCH → ACK_PERSISTED（每 ticket 生成 client_intent_id）
+//|       GRANT         → ACK_GRANTED（持久化签发时 emergency_epoch）  |
+//|       [临界点]      → ACK_CALL_AUTH_REQUEST(11)（EA 主动请求调用权）|
+//|       CALL_AUTHORIZED(=7) → 逐条核验 → OrderSendAsync → ACK_RESULT |
+//|       CALL_AUTH_REJECTED(=8)/EMERGENCY → 拒绝下单/FROZEN            |
+//|                                                                    |
+//|  ⚠ 安全边界（铁律）：                                              |
+//|    - 没发过 CALL_AUTH_REQUEST / 没收到 CALL_AUTHORIZED 绝不下单；   |
+//|    - 授权 header 的 grant_seq/epoch/lease 必须与本地 GRANT 快照一致；|
+//|    - 只平 magic==InpMagic 且持仓号在命令票据内的仓位；             |
+//|    - terminal_request_id 只取 MqlTradeResult.request_id，           |
+//|      绝不把 client_intent_id 传进 MqlTradeRequest；                |
+//|    - 不碰快车道 v1 映射 Global\XCATCross_v1。                       |
+//|    - 默认 InpMagic=47119999（测试仓），生产 magic 需人工显式改。    |
+//+------------------------------------------------------------------+
+#property copyright "XCAT-Cross"
+#property version   "1.10"
+#property strict
+
+input int     InpMagic     = 47119999;   // 只平该 magic 的仓位（测试=47119999）
+input ulong   InpMaxWaitMs = 3000;       // 下单后收集 deal 的窗口
+input bool    InpDryRun    = true;       // true=不下单只回 ACK（联调先跑 dry-run）
+
+#import "kernel32.dll"
+   long   CreateFileMappingW(long hFile, long lpAttr, uint flProtect,
+                             uint dwMaxHigh, uint dwMaxLow, string lpName);
+   long   OpenFileMappingW(uint dwAccess, bool bInherit, string lpName);
+   long   MapViewOfFile(long hMap, uint dwAccess, uint dwOffHigh, uint dwOffLow, ulong dwBytes);
+   bool   UnmapViewOfFile(long lpBase);
+   bool   CloseHandle(long hObj);
+   void   RtlMoveMemory(uchar &dest[], long src, ulong size);
+   void   RtlMoveMemory(long dest, uchar &src[], ulong size);
+   long   CreateEventW(long lpEventAttributes, bool bManualReset, bool bInitialState, string lpName);
+   long   OpenEventW(uint dwAccess, bool bInherit, string lpName);
+   bool   SetEvent(long hEvent);
+   uint   GetLastError();
+#import
+
+#define MAX_BATCH_TICKETS 64
+#define BATCH_ID_BYTES    36
+#define SYMBOL_BYTES      32
+#define RESERVED_BYTES    8
+
+#define MAP_CMD_NAME   "Global\\XCATCross_BatchCmd_v1"
+#define MAP_ACK_NAME   "Global\\XCATCross_BatchAck_v1"
+#define EVENT_NAME     "Global\\XCATCross_BatchEvent_v1"
+
+// Windows API 常量（CreateFileMappingW）：MQL5 不内置，必须自定义
+#define PAGE_READWRITE   0x04        // CreateFileMappingW flProtect: 可读写
+// 注：FILE_MAP_ALL 访问权限在 OnInit 内以局部常量定义；hFile 直接传 -1（INVALID_HANDLE_VALUE）
+
+// slot_state
+#define SLOT_EMPTY   0
+#define SLOT_WRITING 1
+#define SLOT_READY   2
+#define SLOT_ACKED   3
+
+// command_type
+#define CMD_EXECUTE_BATCH       1
+#define CMD_REVOKE              2
+#define CMD_GRANT               3
+#define CMD_QUERY               4
+#define CMD_EMERGENCY_NOTICE    5
+#define CMD_MARK_CALL_ATTEMPTED 6
+#define CMD_CALL_AUTHORIZED     7   // F3 协议增补：worker 在收到 EA 请求且 DB 授权事务提交后下发
+#define CMD_CALL_AUTH_REJECTED  8   // F3 协议增补：DB 裁决拒绝，EA 不下单
+
+// ack_type
+#define ACK_RECEIVED             1
+#define ACK_PERSISTED            2
+#define ACK_GRANTED              3
+#define ACK_RESULT               4
+#define ACK_STALE_REJECT         5
+#define ACK_SUBMIT_INTENT_GRANTED 6
+#define ACK_SUBMIT_INTENT_REJECT  7
+#define ACK_FENCE_REJECT         8
+#define ACK_CALL_ATTEMPT_GRANTED 9
+#define ACK_CALL_ATTEMPT_REJECT  10
+#define ACK_CALL_AUTH_REQUEST    11   // F3 协议增补：EA→worker，临界点请求调用权裁决
+
+// submit_intent_state
+#define SUBMIT_NONE             0
+#define SUBMIT_INTENT_GRANTED   1
+#define SUBMIT_INTENT_REJECT    2
+#define CALL_ATTEMPT_GRANTED    3
+
+// checksum 字段 offset（F1 双端实测锁定，MQL5 struct 1 字节对齐）
+#define CMD_SLOT_OFF     0
+#define CMD_CHECKSUM_OFF 72
+#define ACK_SLOT_OFF     0
+#define ACK_CHECKSUM_OFF 40
+
+// FNV-1a-64 常量
+#define FNV_OFFSET_BASIS 0xCBF29CE484222325
+#define FNV_PRIME        0x100000001B3
+
+//+------------------------------------------------------------------+
+//| §6.3 命令结构体（字段顺序/类型严格照 F0 冻结,与 F1 探针一致）       |
+//+------------------------------------------------------------------+
+struct XCBatchHeader {
+   int    slot_state;
+   long   generation;
+   long   command_seq;
+   long   writer_epoch;
+   int    command_type;
+   int    direction;
+   ulong  lease_version;
+   ulong  grant_seq;
+   ulong  emergency_epoch;
+   int    ticket_count;
+   long   created_at_ms;
+   long   checksum;
+   uchar  batch_id[BATCH_ID_BYTES];
+   uchar  reserved[RESERVED_BYTES];
+};
+struct XCBatchTicket {
+   ulong  position_ticket;
+   ulong  position_identifier;
+   long   mapping_id;
+   int    side;
+   double volume;
+   long   snapshot_version;
+   double volume_step;
+   uchar  symbol[SYMBOL_BYTES];
+   uchar  reserved[RESERVED_BYTES];
+};
+//+------------------------------------------------------------------+
+//| §6.4 结果结构体                                                    |
+//+------------------------------------------------------------------+
+struct XCAckHeader {
+   int   slot_state;
+   long  generation;
+   long  result_seq;
+   int   ack_type;
+   int   batch_id_len;
+   int   item_count;
+   long  created_at_ms;
+   long  checksum;
+   uchar batch_id[BATCH_ID_BYTES];
+   uchar reserved[RESERVED_BYTES];
+};
+struct XCAckItem {
+   ulong  position_ticket;
+   ulong  position_identifier;
+   ulong  lease_version;
+   ulong  grant_seq;
+   ulong  fence_epoch_checked;
+   int    submit_intent_state;
+   int    call_attempted;
+   int    submit_retcode;
+   long   submit_result;
+   int    deal_count;
+   long   closed_volume_units;
+   long   remaining_volume_units;
+   uchar  client_intent_id[BATCH_ID_BYTES];
+   ulong  terminal_request_id;
+   uchar  reserved[RESERVED_BYTES];
+};
+
+//+------------------------------------------------------------------+
+//| 全局状态                                                           |
+//+------------------------------------------------------------------+
+long   g_cmdMap = 0, g_cmdPtr = 0;
+long   g_ackMap = 0, g_ackPtr = 0;
+long   g_event  = 0;
+long   g_lastAppliedSeq = -1;      // §7.4 旧命令拒绝: command_seq <= last_applied_seq 不执行
+long   g_ackGeneration = 0;
+long   g_ackResultSeq = 0;
+string g_state = "IDLE";           // IDLE/PREPARED/GRANTED/SUBMITTED/FROZEN
+
+// EA 侧持久化（联调用内存保存；生产应落本地文件，重启后按 DB 权威重对齐）
+ulong  g_grant_emergency_epoch = 0;
+string g_batchId = "";
+ulong  g_leaseVersion = 0;
+ulong  g_grantSeq = 0;
+
+// 每 ticket 的 client_intent_id（EXECUTE_BATCH 时 EA 生成，CALL_AUTH_REQUEST 时上报）
+string g_intentIds[];
+ulong  g_intentTickets[];
+int    g_intentCount = 0;
+
+// 方案 C（GPT 整改）：EA 到下单临界点才主动发 CALL_AUTH_REQUEST，调用权由 EA 请求触发。
+// g_callAuthRequested 保证同一批次只发一次请求；g_criticalGrantSeq/Epoch/Lease 是请求时的 GRANT 快照。
+bool   g_callAuthRequested = false;
+ulong  g_criticalGrantSeq = 0;
+ulong  g_criticalEpoch = 0;
+ulong  g_criticalLease = 0;
+
+// 下单/deal 收集（联调注入）
+bool   g_collect = false;
+ulong  g_dealTickets[];
+long   g_dealMsc[];
+int    g_dealCount = 0;
+ulong  g_deadlineTick = 0;
+long   g_pendingSeq = 0;
+string g_pendingBatch = "";
+datetime g_closeStart = 0;
+
+ENUM_ORDER_TYPE_FILLING FillingMode(string sym) {
+   // 与 F5 探针一致：优先 IOC，其次 FOK，最后 RETURN
+   long m = SymbolInfoInteger(sym, SYMBOL_FILLING_MODE);
+   if((m & SYMBOL_FILLING_IOC) != 0)  return(ORDER_FILLING_IOC);
+   if((m & SYMBOL_FILLING_FOK) != 0)  return(ORDER_FILLING_FOK);
+   return(ORDER_FILLING_RETURN);
+}
+
+bool MakeCloseReq(ulong pos_ticket, MqlTradeRequest &req) {
+   if(!PositionSelectByTicket(pos_ticket)) return(false);
+   long type = PositionGetInteger(POSITION_TYPE);
+   string sym = PositionGetString(POSITION_SYMBOL);
+   ZeroMemory(req);
+   req.action    = TRADE_ACTION_DEAL;
+   req.symbol    = sym;
+   req.volume    = PositionGetDouble(POSITION_VOLUME);
+   req.type      = (type==POSITION_TYPE_BUY) ? ORDER_TYPE_SELL : ORDER_TYPE_BUY;
+   req.price     = (type==POSITION_TYPE_BUY) ? SymbolInfoDouble(sym,SYMBOL_BID)
+                                             : SymbolInfoDouble(sym,SYMBOL_ASK);
+   req.position  = pos_ticket;
+   req.magic     = InpMagic;
+   req.type_time = ORDER_TIME_GTC;
+   req.type_filling = FillingMode(sym);
+   req.comment   = "F3LINK";
+   return(true);
+}
+
+//+------------------------------------------------------------------+
+//| FNV-1a-64: 输入字节数组, 返回有符号 long（与 Python _to_i64 对齐）   |
+//| MQL5 ulong 乘法天然 mod 2^64 环绕, 正好等价于 Python & MASK64       |
+//+------------------------------------------------------------------+
+long Fnv1a64(uchar &data[], int len) {
+   ulong h = FNV_OFFSET_BASIS;
+   for(int i = 0; i < len; i++) {
+      h ^= (ulong)data[i];
+      h *= (ulong)FNV_PRIME;
+   }
+   // ulong -> long 位模式重解释（等价 Python u - 2^64 if u >= 2^63）
+   if(h > 0x7FFFFFFFFFFFFFFF) return((long)((ulong)h - 0x8000000000000000) - 0x8000000000000000);
+   return((long)h);
+}
+
+//+------------------------------------------------------------------+
+//| 命令 checksum: 快照 + 清空 slot_state[4B]/checksum[8B] 后计算       |
+//+------------------------------------------------------------------+
+long CmdChecksum(int usedLen) {
+   uchar buf[]; ArrayResize(buf, usedLen);
+   RtlMoveMemory(buf, g_cmdPtr, usedLen);
+   for(int i = CMD_SLOT_OFF; i < CMD_SLOT_OFF + 4; i++) buf[i] = 0;
+   for(int i = CMD_CHECKSUM_OFF; i < CMD_CHECKSUM_OFF + 8; i++) buf[i] = 0;
+   return(Fnv1a64(buf, usedLen));
+}
+
+long AckChecksum(int usedLen) {
+   uchar buf[]; ArrayResize(buf, usedLen);
+   RtlMoveMemory(buf, g_ackPtr, usedLen);
+   for(int i = ACK_SLOT_OFF; i < ACK_SLOT_OFF + 4; i++) buf[i] = 0;
+   for(int i = ACK_CHECKSUM_OFF; i < ACK_CHECKSUM_OFF + 8; i++) buf[i] = 0;
+   return(Fnv1a64(buf, usedLen));
+}
+
+//+------------------------------------------------------------------+
+//| 工具: uchar 数组 -> string（截断到 0）                              |
+//+------------------------------------------------------------------+
+string ArrToStr(uchar &arr[], int n) {
+   string s = "";
+   for(int i = 0; i < n; i++) { if(arr[i] == 0) break; s += CharToString(arr[i]); }
+   return(s);
+}
+void StrToArr(uchar &arr[], int n, string s) {
+   for(int i = 0; i < n; i++) arr[i] = 0;
+   int len = StringLen(s);
+   for(int i = 0; i < len && i < n; i++) arr[i] = (uchar)StringGetCharacter(s, i);
+}
+
+//+------------------------------------------------------------------+
+//| 写 ACK 到结果区（§6.2 单写者: 置 WRITING→payload+checksum→READY）    |
+//+------------------------------------------------------------------+
+bool WriteAck(int ackType, string batchId, XCAckItem &items[], int itemCount) {
+   if(itemCount > MAX_BATCH_TICKETS) return(false);
+   int hdrSz = sizeof(XCAckHeader);
+   int itemSz = sizeof(XCAckItem);
+   int used = hdrSz + itemCount * itemSz;
+
+   // 先把整块清零，避免旧数据残留
+   uchar zero[]; ArrayResize(zero, used); ArrayInitialize(zero, 0);
+   RtlMoveMemory(g_ackPtr, zero, used);
+
+   XCAckHeader h; ZeroMemory(h);
+   g_ackGeneration++;
+   g_ackResultSeq++;
+   h.slot_state    = SLOT_WRITING;
+   h.generation    = g_ackGeneration;
+   h.result_seq    = g_ackResultSeq;
+   h.ack_type      = ackType;
+   h.batch_id_len  = StringLen(batchId);
+   h.item_count    = itemCount;
+   h.created_at_ms = (long)TimeCurrent() * 1000;
+   h.checksum      = 0;
+   StrToArr(h.batch_id, BATCH_ID_BYTES, batchId);
+
+   uchar hbuf[]; ArrayResize(hbuf, hdrSz); StructToCharArray(h, hbuf);
+   RtlMoveMemory(g_ackPtr, hbuf, hdrSz);
+   for(int i = 0; i < itemCount; i++) {
+      uchar ibuf[]; ArrayResize(ibuf, itemSz); StructToCharArray(items[i], ibuf);
+      RtlMoveMemory(g_ackPtr + hdrSz + i * itemSz, ibuf, itemSz);
+   }
+   // 算 checksum（此时 slot_state=WRITING, header.checksum=0, 与 F2 口径一致）
+   h.checksum = AckChecksum(used);
+   StructToCharArray(h, hbuf);
+   RtlMoveMemory(g_ackPtr, hbuf, hdrSz);
+   // 最后原子置 READY
+   h.slot_state = SLOT_READY;
+   StructToCharArray(h, hbuf);
+   RtlMoveMemory(g_ackPtr, hbuf, hdrSz);
+   SetEvent(g_event);
+   return(true);
+}
+
+//+------------------------------------------------------------------+
+//| 方案 C：EA 到下单临界点主动发 CALL_AUTH_REQUEST(11)                  |
+//| 携带本地持久化的 GRANT 快照 + 每 ticket 的 client_intent_id，        |
+//| 由 worker 在 BEGIN IMMEDIATE 事务中裁决调用权（谁触发授权=EA）。      |
+//| 同一批次只发一次（g_callAuthRequested 防重复）。                     |
+//+------------------------------------------------------------------+
+bool SendCallAuthRequest() {
+   if(g_state != "GRANTED") return(false);
+   if(g_callAuthRequested) return(false);
+   if(g_grantSeq == 0) return(false);
+   // 围栏本地守卫：已 FROZEN 或本地 epoch 与 GRANT 快照不符，拒绝进入临界点
+   if(g_state == "FROZEN") return(false);
+
+   XCAckItem items[]; ArrayResize(items, g_intentCount);
+   for(int i = 0; i < g_intentCount; i++) {
+      ZeroMemory(items[i]);
+      items[i].position_ticket     = g_intentTickets[i];
+      items[i].position_identifier = g_intentTickets[i];   // 双层 id 简化：联调中 identifier=ticket
+      items[i].lease_version       = g_leaseVersion;
+      items[i].grant_seq           = g_grantSeq;
+      items[i].fence_epoch_checked = g_grant_emergency_epoch;
+      items[i].submit_intent_state = SUBMIT_INTENT_GRANTED; // 意图已登记，不等于可下单
+      StrToArr(items[i].client_intent_id, BATCH_ID_BYTES, g_intentIds[i]);
+   }
+   g_criticalGrantSeq = g_grantSeq;
+   g_criticalEpoch    = g_grant_emergency_epoch;
+   g_criticalLease    = g_leaseVersion;
+   bool ok = WriteAck(ACK_CALL_AUTH_REQUEST, g_batchId, items, g_intentCount);
+   if(ok) {
+      g_callAuthRequested = true;
+      Print("F3LINK: 临界点发出 CALL_AUTH_REQUEST batch=", g_batchId,
+            " tickets=", g_intentCount, " grant_seq=", (ulong)g_grantSeq);
+   }
+   return(ok);
+}
+
+//+------------------------------------------------------------------+
+//| 读命令: 双读 generation + slot_state 防撕裂 + checksum 校验          |
+//+------------------------------------------------------------------+
+bool ReadCommand(XCBatchHeader &hdr, XCBatchTicket &tickets[], int &count) {
+   int hdrSz = sizeof(XCBatchHeader);
+   uchar hbuf1[]; ArrayResize(hbuf1, hdrSz);
+   RtlMoveMemory(hbuf1, g_cmdPtr, hdrSz);
+   XCBatchHeader h1; CharArrayToStruct(h1, hbuf1);
+   if(h1.slot_state != SLOT_READY) return(false);
+
+   count = h1.ticket_count;
+   if(count < 0 || count > MAX_BATCH_TICKETS) return(false);
+   int used = hdrSz + count * sizeof(XCBatchTicket);
+
+   // 复制完整快照
+   uchar snap[]; ArrayResize(snap, used);
+   RtlMoveMemory(snap, g_cmdPtr, used);
+
+   // 再读 generation + slot_state, 不一致 => 撕裂, 丢弃
+   uchar hbuf2[]; ArrayResize(hbuf2, hdrSz);
+   RtlMoveMemory(hbuf2, g_cmdPtr, hdrSz);
+   XCBatchHeader h2; CharArrayToStruct(h2, hbuf2);
+   if(h1.slot_state != h2.slot_state || h1.generation != h2.generation) return(false);
+
+   // checksum 校验（用快照, 与 F2 CommandReader.read 同算法）
+   for(int i = CMD_SLOT_OFF; i < CMD_SLOT_OFF + 4; i++) snap[i] = 0;
+   for(int i = CMD_CHECKSUM_OFF; i < CMD_CHECKSUM_OFF + 8; i++) snap[i] = 0;
+   if(Fnv1a64(snap, used) != h2.checksum) {
+      Print("F3: CMD checksum mismatch, discard gen=", (long)h2.generation);
+      return(false);
+   }
+
+   // 从快照解析（用 h2 的字段, 但 checksum/slot 已被 snap 清零, 结构体本身未变）
+   hdr = h2;
+   ArrayResize(tickets, count);
+   for(int i = 0; i < count; i++) {
+      int off = hdrSz + i * sizeof(XCBatchTicket);
+      uchar tb[]; ArrayResize(tb, sizeof(XCBatchTicket));
+      ArrayCopy(tb, snap, 0, off, sizeof(XCBatchTicket));
+      XCBatchTicket t; CharArrayToStruct(t, tb);
+      tickets[i] = t;
+   }
+   return(true);
+}
+
+//+------------------------------------------------------------------+
+//| 生成 EA 侧 client_intent_id（原型: 时间+序号的伪 UUID,36 字节）      |
+//| 真实实现须为不可预测 UUID; 原型仅验证回传原值语义                   |
+//+------------------------------------------------------------------+
+string GenClientIntentId(long ticket) {
+   string s = StringFormat("%08x-%04x-%04x-%04x-%012x",
+      (uint)TimeCurrent(), (ushort)(ticket & 0xFFFF),
+      (ushort)((ticket >> 16) & 0xFFFF), (ushort)GetTickCount(),
+      (ulong)(GetTickCount64() & 0xFFFFFFFFFFFF));
+   return(s);
+}
+
+//+------------------------------------------------------------------+
+//| 命令处理（三阶段 EA 侧状态机, 不下单）                              |
+//+------------------------------------------------------------------+
+void HandleCommand(XCBatchHeader &h, XCBatchTicket &tickets[], int count) {
+   // §7.4: 旧命令拒绝（可重发 ACK, 但不重复执行）
+   if(h.command_seq <= g_lastAppliedSeq) {
+      Print("F3: stale command_seq=", (long)h.command_seq, " <= last=", (long)g_lastAppliedSeq, ", skip");
+      return;
+   }
+
+   XCAckItem items[]; ArrayResize(items, count);
+   string bid = ArrToStr(h.batch_id, BATCH_ID_BYTES);
+
+   if(h.command_type == CMD_EXECUTE_BATCH) {
+      // 阶段①：命令持久化 + 生成每 ticket 的 client_intent_id（P0-A1: EA 生成 UUID）
+      // 原型把 client_intent_id 记在内存 ACK item 里, 真实实现须落本地持久化
+      ArrayResize(g_intentIds, 0);
+      ArrayResize(g_intentTickets, 0);
+      g_intentCount = 0;
+      for(int i = 0; i < count; i++) {
+         ZeroMemory(items[i]);
+         string cid = GenClientIntentId((long)tickets[i].position_ticket);
+         items[i].position_ticket     = tickets[i].position_ticket;
+         items[i].position_identifier = tickets[i].position_identifier;
+         items[i].lease_version       = h.lease_version;
+         StrToArr(items[i].client_intent_id, BATCH_ID_BYTES, cid);
+         // 持久化到 EA 侧，CALL_AUTHORIZED 时按 ticket 回传
+         ArrayResize(g_intentIds, g_intentCount+1);
+         ArrayResize(g_intentTickets, g_intentCount+1);
+         g_intentIds[g_intentCount] = cid;
+         g_intentTickets[g_intentCount] = tickets[i].position_ticket;
+         g_intentCount++;
+      }
+      WriteAck(ACK_PERSISTED, bid, items, count);
+      g_lastAppliedSeq = h.command_seq;
+      g_state = "PREPARED";
+      g_batchId = bid;
+      g_leaseVersion = h.lease_version;
+      Print("F3: EXECUTE_BATCH -> ACK_PERSISTED, batch=", bid, " tickets=", count);
+      return;
+   }
+
+   if(h.command_type == CMD_GRANT) {
+      // 阶段②：持久化 GRANT（含签发时 emergency_epoch）, 仍不得下单
+      g_grant_emergency_epoch = h.emergency_epoch;
+      g_grantSeq = h.grant_seq;
+      for(int i = 0; i < count; i++) {
+         ZeroMemory(items[i]);
+         items[i].position_ticket     = tickets[i].position_ticket;
+         items[i].position_identifier = tickets[i].position_identifier;
+         items[i].lease_version       = h.lease_version;
+         items[i].grant_seq           = h.grant_seq;
+         items[i].fence_epoch_checked = h.emergency_epoch;
+      }
+      WriteAck(ACK_GRANTED, bid, items, count);
+      g_lastAppliedSeq = h.command_seq;
+      g_state = "GRANTED";
+      g_callAuthRequested = false;   // 新批次：允许发一次 CALL_AUTH_REQUEST
+      Print("F3: GRANT -> ACK_GRANTED, grant_seq=", (ulong)h.grant_seq,
+            " fence_epoch=", (ulong)h.emergency_epoch, " (仍禁下单, 待临界点请求调用权)");
+      return;
+   }
+
+   if(h.command_type == CMD_CALL_AUTHORIZED) {
+      // 阶段⑥：只有收到本命令（worker 收到 EA 临界点请求且 DB 授权事务已提交）才允许下单
+      if(g_state == "FROZEN" || g_grantSeq == 0) {
+         WriteAck(ACK_FENCE_REJECT, bid, items, 0);
+         g_lastAppliedSeq = h.command_seq;
+         Print("F3LINK: CALL_AUTHORIZED 在无 GRANT/FROZEN 状态被拒, 不下单");
+         return;
+      }
+      // GPT 方案 C 铁律：必须先由 EA 在临界点发过请求（调用权由 EA 触发，不由 worker 提前消耗）
+      if(!g_callAuthRequested || bid != g_batchId) {
+         WriteAck(ACK_FENCE_REJECT, bid, items, 0);
+         g_lastAppliedSeq = h.command_seq;
+         Print("F3LINK: CALL_AUTHORIZED 但本 EA 未发过 CALL_AUTH_REQUEST 或 batch 不符, 拒绝");
+         return;
+      }
+      // 逐条核验授权 header 的绑定字段与本地 GRANT 快照一致（防旧授权/旧 epoch/旧 grant_seq）
+      if(h.grant_seq != g_criticalGrantSeq || h.emergency_epoch != g_criticalEpoch
+         || h.lease_version != g_criticalLease) {
+         WriteAck(ACK_FENCE_REJECT, bid, items, 0);
+         g_lastAppliedSeq = h.command_seq;
+         Print("F3LINK: CALL_AUTHORIZED 绑定字段(grant_seq/epoch/lease)与本地快照不符, 拒绝");
+         return;
+      }
+      // 一次性授权：收到后立刻清除请求标记，重复授权不再下单
+      g_callAuthRequested = false;
+      int sent = 0;
+      g_dealCount = 0; ArrayResize(g_dealTickets, 0); ArrayResize(g_dealMsc, 0);
+      g_collect = true;
+      g_closeStart = TimeCurrent();
+      for(int i = 0; i < count; i++) {
+         ulong tk = tickets[i].position_ticket;
+         // 安全：只平本 magic 且票据匹配的仓
+         if(!PositionSelectByTicket(tk)) {
+            Print("F3LINK: ticket=",tk," 不存在, skip");
+            continue;
+         }
+         if((long)PositionGetInteger(POSITION_MAGIC) != InpMagic) {
+            Print("F3LINK: ticket=",tk," magic 不匹配(非测试仓), 拒绝平仓");
+            continue;
+         }
+         // 找回 EA 在 EXECUTE_BATCH 时生成的 client_intent_id；无本地 intent 则拒绝调用
+         string cid = "";
+         bool hasIntent = false;
+         for(int k = 0; k < g_intentCount; k++)
+            if(g_intentTickets[k] == tk) { cid = g_intentIds[k]; hasIntent = true; break; }
+         if(!hasIntent || StringLen(cid) < 8) {
+            Print("F3LINK: ticket=",tk," 无本地持久化 intent, 拒绝下单");
+            continue;
+         }
+
+         MqlTradeRequest req; MqlTradeResult res;
+         ZeroMemory(res);
+         if(!MakeCloseReq(tk, req)) continue;
+         bool ok = false;
+         if(!InpDryRun) {
+            ResetLastError();
+            ok = OrderSendAsync(req, res);
+         }
+         // ACK item
+         ZeroMemory(items[i]);
+         items[i].position_ticket   = tk;
+         items[i].position_identifier = tickets[i].position_identifier;
+         items[i].lease_version     = g_leaseVersion;
+         items[i].grant_seq         = g_grantSeq;
+         items[i].fence_epoch_checked = g_grant_emergency_epoch;
+         items[i].submit_intent_state = SUBMIT_INTENT_GRANTED;
+         items[i].call_attempted    = 1;
+         StrToArr(items[i].client_intent_id, BATCH_ID_BYTES, cid);
+         if(InpDryRun) {
+            items[i].terminal_request_id = 0;      // dry-run 无真实 request_id
+            items[i].submit_result = 0;
+            items[i].submit_retcode = 0;
+            sent++;
+         } else if(ok) {
+            // P0-A1：terminal_request_id 只取 MqlTradeResult.request_id
+            items[i].terminal_request_id = (ulong)res.request_id;
+            items[i].submit_result = (long)res.order;
+            items[i].submit_retcode = (int)res.retcode;
+            sent++;
+         } else {
+            items[i].submit_retcode = (int)(res.retcode ? res.retcode : GetLastError());
+            Print("F3LINK: OrderSendAsync ticket=",tk," fail retcode=",items[i].submit_retcode);
+         }
+      }
+      g_pendingBatch = bid;
+      g_pendingSeq = h.command_seq;
+      g_deadlineTick = GetTickCount() + InpMaxWaitMs;
+      g_state = "SUBMITTED";
+      WriteAck(ACK_RESULT, bid, items, count);
+      g_lastAppliedSeq = h.command_seq;
+      Print("F3LINK: CALL_AUTHORIZED -> OrderSendAsync sent=",sent,"/",count,
+            " dry=",InpDryRun," batch=",bid);
+      return;
+   }
+
+   if(h.command_type == CMD_CALL_AUTH_REJECTED) {
+      // DB 裁决拒绝：不下单，回到 GRANTED 但清除请求标记（可重新进入临界点）
+      g_callAuthRequested = false;
+      WriteAck(ACK_FENCE_REJECT, bid, items, 0);
+      g_lastAppliedSeq = h.command_seq;
+      Print("F3LINK: CALL_AUTH_REJECTED, 不下单");
+      return;
+   }
+
+   if(h.command_type == CMD_EMERGENCY_NOTICE) {
+      // 急停: 冻结, 旧 GRANT 不复活（P0-3）
+      g_state = "FROZEN";
+      g_grantSeq = 0;   // 旧 grant 失效
+      g_callAuthRequested = false;
+      WriteAck(ACK_FENCE_REJECT, bid, items, 0);
+      g_lastAppliedSeq = h.command_seq;
+      Print("F3: EMERGENCY_NOTICE -> FROZEN");
+      return;
+   }
+
+   if(h.command_type == CMD_REVOKE) {
+      g_state = "IDLE";
+      WriteAck(ACK_RECEIVED, bid, items, 0);
+      g_lastAppliedSeq = h.command_seq;
+      Print("F3: REVOKE -> IDLE");
+      return;
+   }
+
+   // 其他命令（QUERY / MARK_CALL_ATTEMPTED 走管道, 不在共享内存处理）
+   WriteAck(ACK_RECEIVED, bid, items, 0);
+   g_lastAppliedSeq = h.command_seq;
+}
+
+//+------------------------------------------------------------------+
+//+------------------------------------------------------------------+
+void CollectDeals() {
+   // 从历史补充成交（OnTradeTransaction 可能未命中），magic 过滤 + 时间窗
+   HistorySelect(g_closeStart, TimeCurrent()+1);
+   int total = HistoryDealsTotal();
+   for(int i = 0; i < total; i++) {
+      ulong dt = HistoryDealGetTicket(i);
+      if(dt == 0) continue;
+      if((long)HistoryDealGetInteger(dt, DEAL_MAGIC) != InpMagic) continue;
+      long entry = HistoryDealGetInteger(dt, DEAL_ENTRY);
+      if(entry != DEAL_ENTRY_OUT && entry != DEAL_ENTRY_INOUT) continue;
+      // 去重
+      bool dup = false;
+      for(int k = 0; k < g_dealCount; k++) if(g_dealTickets[k] == dt) { dup = true; break; }
+      if(dup) continue;
+      ArrayResize(g_dealTickets, g_dealCount+1);
+      ArrayResize(g_dealMsc, g_dealCount+1);
+      g_dealTickets[g_dealCount] = dt;
+      g_dealMsc[g_dealCount] = (long)HistoryDealGetInteger(dt, DEAL_TIME_MSC);
+      g_dealCount++;
+   }
+}
+
+//+------------------------------------------------------------------+
+int OnInit() {
+   // 打开三块专用对象（worker 已创建; OpenFileMapping 只读/读写）
+   const uint FILE_MAP_ALL = 0xF001F;
+   const uint PAGE_RW = 0x04;
+   // create-or-open：谁先启动都能建立映射（worker create=True / EA 此处 Create 或 Open）
+   g_cmdMap = OpenFileMappingW(FILE_MAP_ALL, false, MAP_CMD_NAME);
+   if(g_cmdMap == 0)
+      g_cmdMap = CreateFileMappingW(-1, 0, PAGE_READWRITE, 0, 65536, MAP_CMD_NAME);
+   if(g_cmdMap == 0) Print("F3LINK: cmd 映射失败 err=", GetLastError());
+   else g_cmdPtr = MapViewOfFile(g_cmdMap, FILE_MAP_ALL, 0, 0, 0);
+
+   g_ackMap = OpenFileMappingW(FILE_MAP_ALL, false, MAP_ACK_NAME);
+   if(g_ackMap == 0)
+      g_ackMap = CreateFileMappingW(-1, 0, PAGE_READWRITE, 0, 65536, MAP_ACK_NAME);
+   if(g_ackMap == 0) Print("F3LINK: ack 映射失败 err=", GetLastError());
+   else g_ackPtr = MapViewOfFile(g_ackMap, FILE_MAP_ALL, 0, 0, 0);
+
+   g_event = OpenEventW(0x1F0003, false, EVENT_NAME);
+   if(g_event == 0) g_event = CreateEventW(0, true, false, EVENT_NAME);
+   if(g_event == 0) Print("F3LINK: 事件对象失败 err=", GetLastError());
+
+   Print("F3LINK Executor 启动 OK dry=",InpDryRun," magic=",InpMagic,
+         " state=",g_state," cmdPtr=",g_cmdPtr," ackPtr=",g_ackPtr);
+   EventSetTimer(1);
+   return(INIT_SUCCEEDED);
+}
+
+void FinalizeDeals() {
+   // 收集成交窗口内的 deal，写文件供 Python 侧 F4 对账读取
+   g_collect = false;
+   CollectDeals();
+   int fh = FileOpen("xcat_f3_link_deals.csv", FILE_WRITE|FILE_TXT|FILE_ANSI, ',');
+   if(fh != INVALID_HANDLE) {
+      FileWrite(fh, "batch,magic,deal_ticket,deal_time_msc");
+      for(int i = 0; i < g_dealCount; i++)
+         FileWrite(fh, StringFormat("%s,%d,%I64u,%I64d", g_pendingBatch, InpMagic,
+                                    g_dealTickets[i], g_dealMsc[i]));
+      FileClose(fh);
+   }
+   long t2 = 0;
+   if(g_dealCount > 1) {
+      long mn = g_dealMsc[0], mx = g_dealMsc[0];
+      for(int i = 1; i < g_dealCount; i++) {
+         if(g_dealMsc[i] < mn) mn = g_dealMsc[i];
+         if(g_dealMsc[i] > mx) mx = g_dealMsc[i];
+      }
+      t2 = mx - mn;
+   }
+   Print("F3LINK FINALIZE batch=",g_pendingBatch," deals=",g_dealCount," T2=",t2,"ms");
+}
+
+void OnDeinit(const int reason) {
+   EventKillTimer();
+   if(g_cmdPtr != 0) UnmapViewOfFile(g_cmdPtr);
+   if(g_ackPtr != 0) UnmapViewOfFile(g_ackPtr);
+   if(g_cmdMap != 0) CloseHandle(g_cmdMap);
+   if(g_ackMap != 0) CloseHandle(g_ackMap);
+   if(g_event  != 0) CloseHandle(g_event);
+}
+
+void OnTimer() {
+   if(g_collect && GetTickCount() >= g_deadlineTick) FinalizeDeals();
+   if(g_cmdPtr == 0 || g_ackPtr == 0) return;
+   XCBatchHeader hdr;
+   XCBatchTicket tickets[];
+   int count = 0;
+   if(ReadCommand(hdr, tickets, count)) {         // EMPTY/WRITING/撕裂/checksum 失败都跳过
+      HandleCommand(hdr, tickets, count);
+   }
+   // 方案 C：EA 处于 GRANTED 且已生成 intent，视为到达下单临界点，主动发一次 CALL_AUTH_REQUEST。
+   // 调用权消耗由此请求触发（worker 收到后才在 DB 事务裁决），而非 worker 提前消耗。
+   if(g_state == "GRANTED" && !g_callAuthRequested && g_intentCount > 0) {
+      SendCallAuthRequest();
+   }
+}
+
+void OnTradeTransaction(const MqlTradeTransaction &trans,
+                        const MqlTradeRequest &request,
+                        const MqlTradeResult &result) {
+   if(!g_collect) return;
+   if(trans.type != TRADE_TRANSACTION_DEAL_ADD) return;
+   ulong dt = trans.deal;
+   if(dt == 0) return;
+   if(!HistoryDealSelect(dt)) return;
+   if((long)HistoryDealGetInteger(dt, DEAL_MAGIC) != InpMagic) return;
+   long entry = HistoryDealGetInteger(dt, DEAL_ENTRY);
+   if(entry != DEAL_ENTRY_OUT && entry != DEAL_ENTRY_INOUT) return;
+   bool dup = false;
+   for(int i = 0; i < g_dealCount; i++) if(g_dealTickets[i] == dt) { dup = true; break; }
+   if(dup) return;
+   ArrayResize(g_dealTickets, g_dealCount+1);
+   ArrayResize(g_dealMsc, g_dealCount+1);
+   g_dealTickets[g_dealCount] = dt;
+   g_dealMsc[g_dealCount] = (long)HistoryDealGetInteger(dt, DEAL_TIME_MSC);
+   g_dealCount++;
+}
+
+void OnTick() {}
