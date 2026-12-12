@@ -1,14 +1,17 @@
-# F3 v2.10 · 真实 MQL5 WAL 断电恢复测试步骤（需用户挂机执行）
+# F3 v2.20 · 真实 MQL5 WAL 断电恢复 / 原子替换测试步骤（需用户挂机执行）
 
-> 依据：GPT 第三轮复核要求"真实 MQL5 EA 的 WAL 文件重启测试，不能只用 SimEA 内存镜像代替"。
+> 依据：GPT 第三轮要求"真实 MQL5 EA 的 WAL 文件重启测试，不能只用 SimEA 代替" +
+> 第四轮 P0-1 要求"原子替换前/中/后三种崩溃测试、正式缺失但 TMP 存在不得当无 WAL"。
 > 状态：**未执行**。本文件是操作步骤，不是通过报告。执行后需把每一步实测输出贴回，才计入验收。
 > 边界：dry-run 模式，不下真实订单（magic=47119999 测试仓占位票据）。
+> v2.20 变更：WAL 替换改为 `MoveFileExW(MOVEFILE_REPLACE_EXISTING|WRITE_THROUGH)` 真原子换名；
+> checksum 覆盖完整快照（含首行 batch/state/expected/count）；新增场景 E/F/G/H 覆盖替换崩溃窗口。
 
 ---
 
 ## 前置
 
-- 从端 MT5（账号 40021868）已加载 **v2.10** ex5（`XCAT_F3_LinkExecutor.mq5`，版本号在图表 EA 属性确认）。
+- 从端 MT5（账号 40021868）已加载 **v2.20** ex5（`XCAT_F3_LinkExecutor.mq5`，版本号在图表 EA 属性确认）。
 - `MQL5/Files/` 目录可写；测试前清空旧文件：`xcat_f3_intent_wal.csv`、`xcat_f3_intent_wal.tmp`、`xcat_f3_link_deals.csv`。
 - 保留终端日志 `MQL5/logs/20261212.log` 便于取证。
 
@@ -65,6 +68,41 @@
 
 ---
 
+## 场景 E：替换前崩溃（正式 WAL 存在、TMP 已写完但未替换）→ 对应 P0-1
+
+1. 先跑一次 dry-run 生成合法正式 WAL（同场景 A 步骤 1），把该文件另存为 `wal_good.csv` 备份。
+2. 再跑第二次 dry-run 到临界点，在 EA 写完 `xcat_f3_intent_wal.tmp` 但尚未换名时**冻结/关闭终端**
+   （可用把 `xcat_f3_intent_wal.csv` 设为只读制造 MoveFileExW 失败，使 TMP 保留）。
+3. 确认 `MQL5/Files/` 下 **正式 WAL 仍在（旧快照）+ TMP 存在（新快照）**。
+4. 重启 EA，日志应见：`F3LINK: WAL 检测到未完成替换（正式缺失或TMP残留）→ 整批 UNKNOWN/FROZEN（tmpOk=true）`；
+   启动行 `unknown=true`。
+5. 再跑一次 dry-run，确认 EA 零下单（旧 CMD7 被 UNKNOWN 硬门禁拒绝）。
+6. 判定：替换失败残留 TMP 没有被当作正常快照放行。
+
+## 场景 F：替换前崩溃（正式 WAL 被删、TMP 存在）→ 对应 P0-1
+
+1. 跑 dry-run 生成合法 WAL，备份为 `wal_good.csv`。
+2. 手动删除 `xcat_f3_intent_wal.csv`，保留同名 `.tmp`（可用备份改名为 `.tmp`）。
+3. 重启 EA，日志应见 `未完成替换 → UNKNOWN/FROZEN（tmpOk=true）`，启动行 `unknown=true`。
+4. **关键**：不得出现"无 WAL = 无未完成批次"的干净启动；不得重新生成 cid。
+5. 判定：正式缺失但 TMP 存在时，没有被误判为无 WAL。
+
+## 场景 G：替换后崩溃（正式 WAL 已是新快照、无 TMP）→ 对应 P0-1/P0-5
+
+1. 正常跑 dry-run 使替换完成（`MoveFileExW` 成功后 TMP 自动消失）。
+2. 确认目录下只有 `xcat_f3_intent_wal.csv`、无 `.tmp`。
+3. 重启 EA，日志应见按快照精确恢复（`walRestored=票數`、`unknown=false` 或按在途状态 UNKNOWN），**不得**见 WAL 损坏。
+4. 判定：原子替换完成后快照完整可读，精确恢复不重新授权。
+
+## 场景 H：篡改 WAL 首行 state（逐票数据不变）→ 对应 P0-2
+
+1. 跑 dry-run 生成合法 WAL，备份。
+2. 用文本编辑器只把首行 `GRANTED` 改成 `SUBMITTED`（**不要改 checksum，不要改任何数据行**）。
+3. 重启 EA，日志应见 `WAL 快照损坏/不完整 → 整批 UNKNOWN/FROZEN`；启动行 `unknown=true`。
+4. 判定：checksum 覆盖首行，state 篡改被检出，没有恢复成 GRANTED 重开请求入口。
+
+---
+
 ## 交付要求（执行后）
 
 把以下四项证据贴回，才可宣称场景通过：
@@ -72,5 +110,6 @@
 2. WAL 文件内容（场景 A/B，注意不要包含任何私钥——本 WAL 只含 ticket/cid/身份/状态）。
 3. `f3_link_mt5.py` 每次运行的控制台输出与 `f3_link_mt5_results.json`。
 4. 场景 C/D 的 fail-closed 日志截图或文本。
+5. 场景 E/F/G/H 的原子替换崩溃窗口日志（含 `未完成替换 → UNKNOWN/FROZEN` 与 `tmpOk=true`）+ 对应 WAL/TMP 文件快照。
 
-**未执行前，以上四个场景一律记为"未测试"，不得写入报告称通过。**
+**未执行前，以上 A~H 八个场景一律记为"未测试"，不得写入报告称通过。SimEA 测试不代替真机。**

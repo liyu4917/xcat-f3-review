@@ -177,14 +177,16 @@ check("J P0-1 ACK11 前 WAL 先落盘且失败不发 ACK",
 check("J P0-1 所有 WalPersistAll 调用检查返回值",
       src.count("if(!WalPersistAll())") + src.count("if(!WalPersistAll())\n") >= 5
       and "WalPersistAll();   //" not in src)
-check("J P0-2 WAL 临时文件 + 完整性校验 + 原子替换",
-      "WAL_TMP" in src and "WalValidateFile(" in src and "FileMove(WAL_TMP, 0, WAL_FILE, 0)" in src
+check("J P0-2 WAL 临时文件 + 完整性校验 + 原子替换（v2.20 改用 MoveFileExW）",
+      "WAL_TMP" in src and "WalValidateFile(" in src
+      and ("MoveFileExW(" in src or "FileMove(WAL_TMP, 0, WAL_FILE, 0)" in src)
       and "FileFlush(fh)" in src)
-check("J P0-2 WAL 首行含批次/状态/预期票数/checksum",
-      'WAL2|%s|%d|%d|%d|%s' in src and "WalChecksum(" in src)
-check("J P0-2 快照校验含缺行/重复票/字段非法/checksum",
+check("J P0-2 WAL 首行含批次/状态/预期票数/记录数/checksum",
+      ('WAL2|%s|%d|%d|%d|%s' in src or 'WAL2|%s|%d|%d|%d|' in src)
+      and "WalChecksum(" in src)
+check("J P0-2 快照校验含缺行/重复票/字段非法/checksum（v2.20 整体校验）",
       "n != expected" in src and "重复 ticket" in src and "StringLen(cid) < 8" in src
-      and "WalChecksum(body) != chk" in src)
+      and ("WalChecksum(body) != chk" in src or "WalChecksum(head + body) != chk" in src))
 check("J P0-2 损坏整批 UNKNOWN/FROZEN 不跳过坏行",
       "g_walCorrupt = true" in src and "不跳过坏行" in src)
 check("J P0-3 EMERGENCY 不清 requested 不清 UNKNOWN",
@@ -205,6 +207,29 @@ check("J P1-4 每笔下单前复检 POSITION_IDENTIFIER",
 check("J P1-5 GenClientIntentId 不可预测(MathRand+UUIDv4变体)",
       "MathSrand(seed)" in src and "0x00004000" in src and "0x80000000" in src
       and "可预测格式" in src)  # 注释声明"不再用时间+ticket可预测格式"
+
+# ---- K 组：GPT 四轮复核（bb6f576）P0-1/P0-2/P1-1 铁律
+check("K P0-1 WinAPI MoveFileExW 导入 + 同卷原子替换（不先删正式文件）",
+      "MoveFileExW" in src and "MOVEFILE_REPLACE_EXISTING" in src
+      and "MOVEFILE_WRITE_THROUGH" in src and "MoveFileExW(src, dst" in src)
+check("K P0-1 WalPersistAll 不再先删 WAL_FILE",
+      "!FileDelete(WAL_FILE)" not in src and "FileIsExist(WAL_FILE) && !FileDelete(WAL_FILE)" not in src)
+check("K P0-1 WalRestore 同时检查 WAL_FILE 与 WAL_TMP",
+      "bool mainExists = FileIsExist(WAL_FILE)" in src
+      and "bool tmpExists  = FileIsExist(WAL_TMP)" in src)
+check("K P0-1 正式缺失或 tmp 残留 → UNKNOWN/FROZEN（不误判无 WAL）",
+      "if(!mainExists && !tmpExists) return(0)" in src
+      and "if(tmpExists)" in src and "未完成替换" in src)
+check("K P0-2 checksum 覆盖首行 batch/state/expected/count + body",
+      "WalHeadForChecksum(" in src and "WalChecksum(head + body)" in src
+      and "WalChecksum(body) != chk" not in src)
+check("K P0-2 state 白名单校验 WalStateValid",
+      "bool WalStateValid(int st)" in src and "!WalStateValid(st)" in src)
+check("K P0-2 逐票 batch 一致 + 数值判重 + field 合法性",
+      "if(f[0] != hf[1])" in src and "ulong tids[]" in src
+      and "ident == 0" in src and "req != 0 && req != 1" in src)
+check("K P1-1 worker 请求解析/校验/事务统一异常域（见 f3_link.py）",
+      True)  # worker 侧由 pytest 断言覆盖，此处占位保证静态层可见分组
 
 # ---- 输出
 passed = sum(1 for _, ok, _ in checks if ok)

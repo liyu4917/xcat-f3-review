@@ -28,7 +28,7 @@
 //|    - 默认 InpMagic=47119999（测试仓），生产 magic 需人工显式改。    |
 //+------------------------------------------------------------------+
 #property copyright "XCAT-Cross"
-#property version   "2.10"
+#property version   "2.20"
 #property strict
 
 input int     InpMagic     = 47119999;   // 只平该 magic 的仓位（测试=47119999）
@@ -48,6 +48,8 @@ input bool    InpDryRun    = true;       // true=不下单只回 ACK（联调先
    long   OpenEventW(uint dwAccess, bool bInherit, string lpName);
    bool   SetEvent(long hEvent);
    uint   GetLastError();
+   // GPT四轮 P0-1：同卷原子替换（MOVEFILE_REPLACE_EXISTING，不删旧文件）
+   bool   MoveFileExW(string lpExisting, string lpNew, uint dwFlags);
 #import
 
 #define MAX_BATCH_TICKETS 64
@@ -61,6 +63,9 @@ input bool    InpDryRun    = true;       // true=不下单只回 ACK（联调先
 
 // Windows API 常量（CreateFileMappingW）：MQL5 不内置，必须自定义
 #define PAGE_READWRITE   0x04        // CreateFileMappingW flProtect: 可读写
+// GPT四轮 P0-1：MoveFileExW 同卷原子替换标志（不删旧文件，内核一次完成换名）
+#define MOVEFILE_REPLACE_EXISTING 0x01
+#define MOVEFILE_WRITE_THROUGH    0x08
 // 注：FILE_MAP_ALL 访问权限在 OnInit 内以局部常量定义；hFile 直接传 -1（INVALID_HANDLE_VALUE）
 
 // slot_state
@@ -329,13 +334,25 @@ string WalEscape(string s) {
    return(s);
 }
 
-// GPT三轮 P0-2：WAL 内容校验和（对拼接的所有数据行算 FNV-1a，复用 CmdChecksum 同款原语）
+// WAL 内容校验和（FNV-1a，与 FNV/CMD checksum 同款原语）
 long WalChecksum(string body) {
    uchar buf[];
    int n = StringLen(body);
    ArrayResize(buf, n);
    for(int i = 0; i < n; i++) buf[i] = (uchar)StringGetCharacter(body, i);
    return(Fnv1a64(buf, n));
+}
+
+// GPT四轮 P0-2：state 必须是已定义集合之一（防止首行被改成任意值绕过校验）
+bool WalStateValid(int st) {
+   return(st == WAL_ST_PREPARED || st == WAL_ST_GRANTED || st == WAL_ST_FROZEN ||
+          st == WAL_ST_REJECTED || st == WAL_ST_UNKNOWN || st == WAL_ST_SUBMITTED);
+}
+
+// GPT四轮 P0-2：checksum 覆盖"完整快照"——首行除 checksum 自身外全部字段 + 全部逐票数据行。
+// head = "WAL2|batch|state|expected|count|"（含结尾分隔符，确保字段边界可辨）
+string WalHeadForChecksum(string batch, int state, int expected, int count) {
+   return(StringFormat("WAL2|%s|%d|%d|%d|", batch, state, expected, count));
 }
 
 // 构造完整快照字符串（首行含 batch/state/expected/count/checksum, 其余每行一票）
@@ -348,21 +365,42 @@ string WalBuildSnapshot(string &outChecksum) {
          WalEscape(g_intentIds[i]), g_intentLeases[i], g_intentGrantSeqs[i],
          g_intentEpochs[i], g_intentRequested[i] ? 1 : 0, g_intentAuthorized[i] ? 1 : 0);
    }
-   outChecksum = IntegerToString(WalChecksum(body));
-   // 首行: WAL2|batch|state|expected|count|checksum（checksum 以十进制字符串写入, 避免窄化）
-   return(StringFormat("WAL2|%s|%d|%d|%d|%s\n%s",
-      WalEscape(g_walBatchId), g_walBatchState, g_walExpectedCount,
-      g_intentCount, outChecksum, body));
+   // 首行原文（不含 checksum 字段）：batch/state/expected/count 全部纳入校验
+   string head = WalHeadForChecksum(WalEscape(g_walBatchId), g_walBatchState,
+                                    g_walExpectedCount, g_intentCount);
+   outChecksum = IntegerToString(WalChecksum(head + body));
+   return(StringFormat("%s%s\n%s", head, outChecksum, body));
 }
 
-// GPT三轮 P0-2：临时文件写完整快照 → FileFlush → 校验 → 原子替换正式 WAL。
+// GPT四轮 P0-1：WAL 绝对路径（FileOpen 用 MQL5/Files 相对路径，MoveFileExW 是 Win32 需绝对路径）
+string WalAbsPath(string fname) {
+   return(TerminalInfoString(TERMINAL_DATA_PATH) + "\\MQL5\\Files\\" + fname);
+}
+
+// GPT四轮 P0-1：真正的同卷原子替换——MoveFileExW(MOVEFILE_REPLACE_EXISTING|WRITE_THROUGH)，
+// 内核一次完成换名，绝不先删正式文件；替换前/中/后崩溃最多留下完整旧文件 + 完整 TMP。
+// 替换失败时保留 TMP（不删），供 OnInit 的崩溃窗口检测进入 UNKNOWN/FROZEN。
+bool WalReplaceAtomic() {
+   string src = WalAbsPath(WAL_TMP);
+   string dst = WalAbsPath(WAL_FILE);
+   if(!MoveFileExW(src, dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+      Print("F3LINK: WAL 原子替换失败（保留TMP供重启检测） err=", GetLastError());
+      return(false);
+   }
+   return(true);
+}
+
+// GPT三轮+四轮：临时文件写完整快照 → FileFlush → 整体校验 → 同卷原子替换。
 // 任何一步失败都返回 false（fail-closed），调用方必须据此禁止发布 ACK/命令。
 bool WalPersistAll() {
    string chk = "";
    string snap = WalBuildSnapshot(chk);
 
-   // 1) 写临时快照（先删旧 tmp）
-   if(FileIsExist(WAL_TMP)) FileDelete(WAL_TMP);
+   // 1) 写临时快照（先删旧 tmp；tmp 不是权威文件，删失败即 fail-closed）
+   if(FileIsExist(WAL_TMP) && !FileDelete(WAL_TMP)) {
+      Print("F3LINK: WAL 旧 tmp 清理失败 err=", GetLastError());
+      return(false);
+   }
    int fh = FileOpen(WAL_TMP, FILE_WRITE|FILE_TXT|FILE_ANSI);
    if(fh == INVALID_HANDLE) {
       Print("F3LINK: WAL tmp 写入失败 err=", GetLastError());
@@ -376,42 +414,40 @@ bool WalPersistAll() {
       return(false);
    }
 
-   // 2) 回读临时快照做完整性校验（票数/重复/cid/checksum），通过才替换
-   if(!WalValidateFile(WAL_TMP, true)) {
+   // 2) 回读临时快照做完整性校验（不载入内存，避免校验过程污染当前状态）
+   if(!WalValidateFile(WAL_TMP, false)) {
       Print("F3LINK: WAL tmp 完整性校验失败, 不替换正式文件（fail-closed）");
       return(false);
    }
 
-   // 3) 原子替换：删旧正式文件 → tmp 改名。任一失败视为写入失败。
-   if(FileIsExist(WAL_FILE) && !FileDelete(WAL_FILE)) {
-      Print("F3LINK: WAL 旧文件删除失败 err=", GetLastError());
-      return(false);
-   }
-   if(!FileMove(WAL_TMP, 0, WAL_FILE, 0)) {
-      Print("F3LINK: WAL tmp 原子替换失败 err=", GetLastError());
-      return(false);
-   }
+   // 3) GPT四轮 P0-1：同卷原子替换（不删旧正式文件）
+   if(!WalReplaceAtomic()) return(false);
    return(true);
 }
 
-// 校验一个 WAL 文件的完整性与字段合法性。
+// 校验一个 WAL 文件的完整性与字段合法性（GPT四轮 P0-2：整体校验）。
+// 校验范围：首行 batch/state/expected/count + 全部逐票行，checksum 覆盖完整快照。
 // loadIntoMemory=true 时把数据载入全局数组；false 时只校验不载入。
-// 返回 true = 完整合法；false = 缺行/重复票/坏 checksum/字段非法/文件不存在。
+// 返回 true = 完整合法；false = 缺行/重复票/坏 checksum/字段非法/非法 state/文件不存在。
 bool WalValidateFile(string fname, bool loadIntoMemory) {
    int fh = FileOpen(fname, FILE_READ|FILE_TXT|FILE_ANSI);
    if(fh == INVALID_HANDLE) return(false);
    string header = FileReadString(fh);
    string hf[];
    int hc = StringSplit(header, '|', hf);
-   if(hc < 6 || hf[0] != "WAL2") { FileClose(fh); return(false); }
+   if(hc != 6 || hf[0] != "WAL2") { FileClose(fh); return(false); }
+   // 首行 batch 必须是合法长度（UUID 36；防御被清空或截短）
+   if(StringLen(hf[1]) < 8) { FileClose(fh); return(false); }
    int st = (int)StringToInteger(hf[2]);
    int expected = (int)StringToInteger(hf[3]);
    int declared = (int)StringToInteger(hf[4]);
    long chk = (long)StringToInteger(hf[5]);
-   if(expected < 0 || expected > MAX_BATCH_TICKETS || declared != expected) { FileClose(fh); return(false); }
+   // GPT四轮 P0-2：state 必须是已定义集合；batch/expected/count 统一校验
+   if(!WalStateValid(st)) { FileClose(fh); return(false); }
+   if(expected < 0 || expected > MAX_BATCH_TICKETS || declared != expected || declared != expected) { FileClose(fh); return(false); }
 
    string body = "";
-   string tids[];
+   ulong tids[];                 // GPT四轮：按数值判重（"01"/"1" 不能绕过）
    int n = 0;
    while(!FileIsEnding(fh)) {
       string line = FileReadString(fh);
@@ -419,14 +455,21 @@ bool WalValidateFile(string fname, bool loadIntoMemory) {
       body += line + "\n";
       string f[];
       int cnt = StringSplit(line, '|', f);
-      if(cnt < 9) { FileClose(fh); return(false); }
+      if(cnt != 9) { FileClose(fh); return(false); }
+      // 逐票 batch 必须与首行一致（防止混批）
+      if(f[0] != hf[1]) { FileClose(fh); return(false); }
       string cid = f[3];
       ulong tk = (ulong)StringToInteger(f[1]);
-      if(StringLen(cid) < 8 || tk == 0) { FileClose(fh); return(false); }  // 字段非法
-      // 重复 ticket 检查
-      for(int j = 0; j < n; j++) if(tids[j] == f[1]) { FileClose(fh); return(false); }
+      ulong ident = (ulong)StringToInteger(f[2]);
+      // 字段非法：cid 太短 / ticket=0 / identifier=0 / requested/authorized 非 0/1
+      int req = (int)StringToInteger(f[7]);
+      int aut = (int)StringToInteger(f[8]);
+      if(StringLen(cid) < 8 || tk == 0 || ident == 0 ||
+         (req != 0 && req != 1) || (aut != 0 && aut != 1)) { FileClose(fh); return(false); }
+      // 重复 ticket（数值判重）
+      for(int j = 0; j < n; j++) if(tids[j] == tk) { FileClose(fh); return(false); }
       ArrayResize(tids, n+1);
-      tids[n] = f[1];
+      tids[n] = tk;
       if(loadIntoMemory) {
          ArrayResize(g_intentIds, n+1);
          ArrayResize(g_intentTickets, n+1);
@@ -437,19 +480,21 @@ bool WalValidateFile(string fname, bool loadIntoMemory) {
          ArrayResize(g_intentRequested, n+1);
          ArrayResize(g_intentAuthorized, n+1);
          g_intentTickets[n]      = tk;
-         g_intentIdentifiers[n]  = (ulong)StringToInteger(f[2]);
+         g_intentIdentifiers[n]  = ident;
          g_intentIds[n]          = cid;
          g_intentLeases[n]       = (ulong)StringToInteger(f[4]);
          g_intentGrantSeqs[n]    = (ulong)StringToInteger(f[5]);
          g_intentEpochs[n]       = (ulong)StringToInteger(f[6]);
-         g_intentRequested[n]    = (StringToInteger(f[7]) == 1);
-         g_intentAuthorized[n]   = (StringToInteger(f[8]) == 1);
+         g_intentRequested[n]    = (req == 1);
+         g_intentAuthorized[n]   = (aut == 1);
       }
       n++;
    }
    FileClose(fh);
-   if(n != expected) return(false);            // 缺行/多行
-   if(WalChecksum(body) != chk) return(false); // checksum 不符 → 截断/篡改
+   if(n != expected) return(false);            // 缺行/多行：batch_id/expected/count 统一校验
+   // GPT四轮 P0-2：checksum 覆盖完整快照（首行 batch/state/expected/count + 全部逐票行）
+   string head = WalHeadForChecksum(hf[1], st, expected, declared);
+   if(WalChecksum(head + body) != chk) return(false);
    if(loadIntoMemory) {
       g_walBatchId = hf[1];
       g_walBatchState = st;
@@ -459,10 +504,29 @@ bool WalValidateFile(string fname, bool loadIntoMemory) {
    return(true);
 }
 
-// EA 重启恢复：校验快照完整性。任何损坏 → g_walCorrupt=true（整批 UNKNOWN/FROZEN，不跳过坏行）。
-// 返回恢复的 ticket 数（0=无 WAL 或损坏）。
+// EA 重启恢复：同时检查正式 WAL 与 TMP（GPT四轮 P0-1 崩溃窗口检测）。
+//  - 正式缺失 + TMP 存在（替换前/中崩溃）：不得当作"无 WAL"，整批 UNKNOWN/FROZEN；
+//    若 TMP 自身合法则载入其逐票身份按 UNKNOWN 保留，供 F4 对账，绝不重开请求入口。
+//  - TMP 存在 + 正式存在（替换失败残留）：同样 UNKNOWN/FROZEN，以 TMP 完整快照为身份来源。
+//  - 仅正式存在且完整：按首行 state 精确恢复。
+// 任何损坏 → g_walCorrupt=true。返回恢复的 ticket 数（0=无 WAL 或损坏）。
 int WalRestore() {
-   if(!FileIsExist(WAL_FILE)) return(0);   // 无 WAL = 无未完成批次
+   bool mainExists = FileIsExist(WAL_FILE);
+   bool tmpExists  = FileIsExist(WAL_TMP);
+
+   if(!mainExists && !tmpExists) return(0);   // 真无 WAL = 无未完成批次
+
+   if(tmpExists) {
+      // 原子替换失败/崩溃窗口：正式可能缺失或过时，TMP 是最后一次完整快照。
+      // GPT四轮 P0-1：绝不能当作"没有批次"，一律 UNKNOWN/FROZEN，只走 F4 对账。
+      bool tmpOk = WalValidateFile(WAL_TMP, true);
+      g_walCorrupt = true;
+      g_walBatchState = WAL_ST_UNKNOWN;
+      Print("F3LINK: WAL 检测到未完成替换（正式缺失或TMP残留）→ 整批 UNKNOWN/FROZEN（tmpOk=",
+            tmpOk ? "true" : "false", "）");
+      return(tmpOk ? g_intentCount : 0);
+   }
+
    if(!WalValidateFile(WAL_FILE, true)) {
       g_walCorrupt = true;
       g_walBatchState = WAL_ST_UNKNOWN;

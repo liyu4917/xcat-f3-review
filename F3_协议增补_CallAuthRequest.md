@@ -277,3 +277,47 @@ acc8 拒绝送达、acc9 CMD 覆盖、acc10 重复授权、acc11 30 票完整执
 P0-3 急停在途保留 / P0-4 UNKNOWN 零下单 / P0-5 精确恢复 / P1-1 拒绝冻结 / P1-2 集合三类 /
 P1-3 事务口径源码断言 / P1-4+P1-5 源码断言 / 30 票文件 WAL 完整。
 真机 MQL5 WAL 断电恢复四场景见 `f3_wal_restart_mt5.md`（**未执行，需用户挂机取证，不冒充通过**）。
+
+---
+
+## 10. 第四轮复核增补（原子替换 + 完整快照校验，v2.20）
+
+> 依据：GPT 对公开仓库 `bb6f576` 的第四轮源码复核（2 P0 + 1 P1）。本节为协议最终增补，不推翻 F0/F1/F2 与前 9 节。
+
+### 10.1 P0-1 WAL 真正原子替换（不得先删正式文件）
+
+- **禁止** `FileDelete(WAL_FILE)` → `FileMove` 两步替换：两步之间存在"正式 WAL 已删、TMP 尚未改名"的崩溃窗口，
+  EA 重启会误判为无未完成批次，丢失 intent 与在途记录。
+- 改用 Windows 同卷原子换名：`MoveFileExW(WAL_TMP_abs, WAL_FILE_abs, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`，
+  内核一步完成，替换前/中/后崩溃最多留下"完整旧正式文件 + 完整 TMP"，不会有无文件窗口。
+- FileOpen 用 `MQL5/Files/` 相对路径；MoveFileExW 用 `TERMINAL_DATA_PATH\MQL5\Files\` 绝对路径（Win32 需绝对路径）。
+- 替换失败时**保留 TMP 不删**，供重启的崩溃窗口检测。
+- **OnInit/WalRestore 同时检查 `WAL_FILE` 与 `WAL_TMP`**：
+  - 正式缺失 + TMP 存在（替换前/中崩溃）、或 TMP 残留（替换失败）→ **整批 UNKNOWN/FROZEN，绝不当作"无 WAL"**；
+    TMP 自身合法则载入其逐票身份供 F4 对账，但不允许重开请求入口或重下单。
+  - 正式存在、无 TMP → 按 §9.5 精确恢复。
+
+### 10.2 P0-2 WAL 完整快照整体校验
+
+- **checksum 覆盖完整快照**：`FNV("WAL2|batch|state|expected|count|" + 全部逐票数据行)`，
+  不再只覆盖逐票 body；首行 batch/state/expected/count 任一被改都会导致 checksum 不符。
+- **state 白名单**：`WalStateValid()` 仅允许 `PREPARED/GRANTED/FROZEN/REJECTED/UNKNOWN/SUBMITTED`；
+  非法 state 一律拒绝（防止首行 state 被改成任意值绕过校验）。
+- 统一校验：batch_id 长度合法、每行 batch 与首行一致（防混批）、expected==declared==实际记录数、
+  ticket 数值判重（防 `"01"/"1"` 绕过）、identifier>0、requested/authorized ∈ {0,1}、cid≥8。
+- 任意头部/字段异常或 checksum 不符 → **整批 UNKNOWN/FROZEN，禁止恢复为 GRANTED**。
+
+### 10.3 P1-1 Worker 拒绝路径闭环（不允许 EA 永久等待）
+
+- `authorize_on_request()` 把**请求解析（items 存在性）、票数校验、重复/缺 ticket 校验、逐票字段校验、DB 批次事务**
+  全部纳入统一 try/except。
+- 可确认属于本批（`batch_id` 匹配）的任一校验失败 → 明确下发 `CALL_AUTH_REJECTED(8)`，EA 冻结不重试。
+- 无法确认请求身份（`batch_id` 缺失/不匹配）→ worker 侧冻结 + 记录 `reject_reason`，绝不静默等待或自行重试，
+  也不误伤其他批次的 CMD8。
+
+### 10.4 第四轮验收映射（17 pytest + 源码铁律）
+
+见 `test_f3_gpt4.py`：崩溃场景 1/2/3/4（正式删除前、TMP 写完替换前、替换后、正式缺失但 TMP 存在）/
+state 篡改而 body 不变 / batch/expected/count 篡改 / 字段损坏与非法 state / Worker 三类畸形请求 CMD8 送达 /
+所有异常零重新授权零下单 / MQL5 v2.20 原子替换与完整校验源码铁律。
+真机 MQL5 原子替换四场景仍需单独执行（`f3_wal_restart_mt5.md` v2.20 更新），**SimEA 不代替真机**。

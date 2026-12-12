@@ -161,13 +161,27 @@ class SimEA:
         self._log(f"临界点发出 CALL_AUTH_REQUEST items={len(items)} (WAL 已先落盘)")
         return True
 
-    # ---- GPT三轮 P0-2：真实文件级 WAL（临时文件+完整性校验+原子替换）----
+    # ---- GPT三/四轮：真实文件级 WAL（临时文件+完整快照校验+原子替换）----
+    # 格式与 MQL5 v2.20 同构：
+    #   首行 WAL2|batch|state|expected|count|checksum
+    #   数据 batch|ticket|identifier|cid|lease|grant_seq|epoch|requested|authorized
+    #   checksum = sha256(首行去校验位 + 全部数据行)[:16]，覆盖 batch/state/expected/count。
+    WAL_STATES = {"PREPARED", "GRANTED", "FROZEN", "REJECTED", "UNKNOWN", "SUBMITTED"}
+
+    @staticmethod
+    def _wal_checksum(head: str, body: str) -> str:
+        import hashlib
+        return hashlib.sha256((head + body).encode("utf-8")).hexdigest()[:16]
+
     def _wal_persist(self, batch_id: str, state: str):
         """把该批次的逐票身份+状态写入文件 WAL（模拟 MQL5 WalPersistAll 的原子快照）。
+        GPT四轮：checksum 覆盖完整快照；写 tmp→fsync→回读整体校验→os.replace 原子替换。
         返回 True=落盘成功；False=失败（调用方须 fail-closed）。"""
         if not self.wal_path:
             return True  # 纯内存模式：视为成功
-        import hashlib, os
+        import os
+        if state not in self.WAL_STATES:
+            return False
         keys = sorted([k for k in self.intent_identity if k[0] == batch_id], key=lambda x: x[1])
         rows = []
         for k in keys:
@@ -175,76 +189,96 @@ class SimEA:
             requested = 1 if k in self.auth_requests_sent else 0
             authorized = 1 if k in self.call_authorized_seen else 0
             rows.append("|".join([
-                str(k[1]), str(ident["identifier"]), ident["cid"], str(ident["lease"]),
+                batch_id, str(k[1]), str(ident["identifier"]), ident["cid"], str(ident["lease"]),
                 str(ident["grant_seq"]), str(ident["epoch"]), str(requested), str(authorized),
             ]))
-        body = "\n".join(rows)
-        checksum = hashlib.sha256(body.encode()).hexdigest()[:16]
-        header = f"WAL2|{batch_id}|{state}|{len(rows)}|{checksum}"
-        snapshot = header + "\n" + (body + "\n" if body else "")
+        body = "".join(r + "\n" for r in rows)
+        head = f"WAL2|{batch_id}|{state}|{len(rows)}|{len(rows)}|"
+        checksum = self._wal_checksum(head, body)
+        snapshot = head + checksum + "\n" + body
         tmp = self.wal_path + ".tmp"
         try:
             with open(tmp, "w", encoding="utf-8", newline="\n") as f:
                 f.write(snapshot)
                 f.flush()
                 os.fsync(f.fileno())          # 等价于 FileFlush 强制落盘
-            # 回读校验完整性（票数/checksum/无重复票）
-            with open(tmp, "r", encoding="utf-8") as f:
-                lines = f.read().splitlines()
-            hf = lines[0].split("|")
-            if len(hf) < 5 or hf[0] != "WAL2" or int(hf[3]) != len(lines) - 1:
+            # 回读整体校验（首行 batch/state/expected/count + 全部逐票行）
+            if self._wal_validate(tmp, batch_id) is None:
                 return False
-            reread_body = "\n".join(lines[1:])
-            if hashlib.sha256(reread_body.encode()).hexdigest()[:16] != hf[4]:
-                return False
-            tks = [r.split("|")[0] for r in lines[1:]]
-            if len(set(tks)) != len(tks):
-                return False
-            os.replace(tmp, self.wal_path)    # 原子替换（等价 FileMove）
+            os.replace(tmp, self.wal_path)    # 同卷原子替换（等价 MoveFileExW REPLACE_EXISTING）
             return True
         except Exception:
             return False
 
-    def _wal_load(self, batch_id: str):
-        """从文件 WAL 校验并恢复。返回 (state, rows) 或 None（文件缺失/损坏 → 整批 UNKNOWN）。
-        rows: [{ticket,identifier,cid,lease,grant_seq,epoch,requested,authorized}]"""
-        if not self.wal_path:
-            return None
-        import hashlib, os
-        if not os.path.exists(self.wal_path):
+    def _wal_validate(self, path: str, batch_id: str):
+        """校验一个 WAL 文件。返回 (state, rows) 或 None（任意头部/字段异常 → 整批拒绝）。"""
+        import os
+        if not os.path.exists(path):
             return None
         try:
-            with open(self.wal_path, "r", encoding="utf-8") as f:
+            with open(path, "r", encoding="utf-8") as f:
                 lines = f.read().splitlines()
+            if not lines:
+                return None
             hf = lines[0].split("|")
-            if len(hf) < 5 or hf[0] != "WAL2" or hf[1] != batch_id:
+            if len(hf) != 6 or hf[0] != "WAL2" or hf[1] != batch_id:
                 return None
-            expected = int(hf[3]); checksum = hf[4]
-            if expected != len(lines) - 1:
+            state = hf[2]
+            if state not in self.WAL_STATES:          # state 白名单
                 return None
-            body = "\n".join(lines[1:])
-            if hashlib.sha256(body.encode()).hexdigest()[:16] != checksum:
+            expected = int(hf[3]); declared = int(hf[4]); checksum = hf[5]
+            if expected < 0 or declared != expected or len(lines) - 1 != expected:
+                return None
+            body = "".join(line + "\n" for line in lines[1:])
+            head = f"WAL2|{hf[1]}|{hf[2]}|{hf[3]}|{hf[4]}|"
+            if self._wal_checksum(head, body) != checksum:   # 覆盖完整快照
                 return None
             rows = []
             seen = set()
             for line in lines[1:]:
-                f_ = line.split("|")
-                if len(f_) < 8 or not f_[2] or int(f_[0]) == 0 or f_[0] in seen:
+                fl = line.split("|")
+                if len(fl) != 9 or fl[0] != batch_id:      # 逐票 batch 一致（防混批）
                     return None
-                seen.add(f_[0])
+                tk = int(fl[1]); ident = int(fl[2])
+                req = int(fl[7]); aut = int(fl[8])
+                if not fl[3] or len(fl[3]) < 8 or tk == 0 or ident == 0:
+                    return None
+                if req not in (0, 1) or aut not in (0, 1):
+                    return None
+                if tk in seen:                             # 数值判重
+                    return None
+                seen.add(tk)
                 rows.append({
-                    "ticket": int(f_[0]), "identifier": int(f_[1]), "cid": f_[2],
-                    "lease": int(f_[3]), "grant_seq": int(f_[4]), "epoch": int(f_[5]),
-                    "requested": f_[6] == "1", "authorized": f_[7] == "1",
+                    "ticket": tk, "identifier": ident, "cid": fl[3],
+                    "lease": int(fl[4]), "grant_seq": int(fl[5]), "epoch": int(fl[6]),
+                    "requested": req == 1, "authorized": aut == 1,
                 })
-            return (hf[2], rows)
+            return (state, rows)
         except Exception:
             return None
+
+    def _wal_load(self, batch_id: str):
+        """从文件 WAL 校验并恢复。返回 (state, rows) 或 None（文件缺失/损坏 → 整批 UNKNOWN）。
+        GPT四轮 P0-1：正式缺失但 tmp 存在（替换前崩溃）、或 tmp 残留（替换失败）→ 一律 None。"""
+        if not self.wal_path:
+            return None
+        import os
+        tmp = self.wal_path + ".tmp"
+        main_exists = os.path.exists(self.wal_path)
+        tmp_exists = os.path.exists(tmp)
+        if not main_exists and not tmp_exists:
+            return None
+        if tmp_exists:
+            # 崩溃窗口：正式可能缺失或过时；即使 tmp 自身合法也不当作"无批次"，交由上层 UNKNOWN
+            return None
+        return self._wal_validate(self.wal_path, batch_id)
 
     def simulate_restart(self, batch_id: str):
         """GPT三轮 P0-2/P0-5：模拟 EA 重启。优先从文件 WAL 校验恢复；
         快照缺失/损坏 → 整批 UNKNOWN/FROZEN（不跳过坏行）；绝不重新生成 cid、不重发、不重下单。"""
         # 先清空内存镜像，强制从文件恢复（真实断电语义）
+        import os
+        tmp_exists = bool(self.wal_path and os.path.exists(self.wal_path + ".tmp"))
         loaded = self._wal_load(batch_id) if self.wal_path else None
         if self.wal_path:
             self.intent_identity.clear()
@@ -254,10 +288,11 @@ class SimEA:
             self.unknown_recovering = False
             self.frozen = False
             if loaded is None:
-                # 文件缺失或损坏 → 整批 UNKNOWN/FROZEN
+                # GPT四轮 P0-1：tmp 残留（替换前/中崩溃）→ 不能当无 WAL，整批 UNKNOWN/FROZEN
+                # 其余：文件缺失/损坏 → 同样是整批 UNKNOWN/FROZEN，绝不重开请求入口
                 self.unknown_recovering = True
                 self.frozen = True
-                return "UNKNOWN_CORRUPT_WAL"
+                return "UNKNOWN_TMP_RECOVERING" if tmp_exists else "UNKNOWN_CORRUPT_WAL"
             state, rows = loaded
             for r in rows:
                 key = (batch_id, r["ticket"])

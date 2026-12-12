@@ -94,6 +94,7 @@ class LinkResult:
     result_ack: Optional[dict] = None
     reconciled: bool = False
     rejected: bool = False               # 收到 CALL_AUTH_REJECTED（fail-closed）
+    reject_reason: Optional[str] = None  # GPT四轮 P1-1：拒绝/无法识别身份的原因（不静默悬空）
     recovery: Optional[dict] = None      # 崩溃恢复对账证据（不重发）
 
 
@@ -289,16 +290,34 @@ class BatchLinkController:
         """收到 EA 临界点请求后，才在 DB 事务中消耗调用权。
         mark_intent_call_attempted 在单个 BEGIN IMMEDIATE 内重校验 fence/epoch/六元/GRANT/intent 并
         条件更新 call_attempted 0->1，与 EMERGENCY 同一把锁竞争、先提交者赢（F0 §5.4，GPT 方案 C）。
+
+        GPT四轮 P1-1：请求解析 / 票数校验 / 逐票字段校验 / DB 批次事务 **统一纳入异常处理**。
+        可确认属于本批请求（batch_id 匹配）的任一校验失败 → 明确下发 CMD8，EA 冻结、不重试；
+        无法确认请求身份（batch_id 缺失/不匹配）→ 记录异常 + worker 侧冻结，绝不静默等待或自行重试。
+        禁止"worker 抛异常但 EA 永久等待"的悬空窗口。
         """
         req = self.result.auth_request
         if req is None:
             raise LinkError("未收到 EA 的 CALL_AUTH_REQUEST，禁止裁决调用权")
-        by_ticket = {int(it["position_ticket"]): it for it in req["items"]}
-        if len(by_ticket) != len(self.result.intents):
-            raise AckMismatch(f"CALL_AUTH_REQUEST item 数不符: {len(by_ticket)} != {len(self.result.intents)}")
-        # GPT P0-3：逐 ticket 核验真实身份字段。grant_seq/epoch/lease 逐票不同，不得再用批次 max。
-        # 任何一张字段不匹配 → 整批 fail-closed，明确下发 CALL_AUTH_REJECTED（P1-2）。
+        # 请求身份判定：只有 batch_id 与本批一致，才允许对该请求下发 CMD8（避免误伤其他批次）
+        req_batch = str(req.get("batch_id", "") or "")
+        identifiable = (req_batch == self.batch_id)
         try:
+            items = req.get("items")
+            if not isinstance(items, list) or not items:
+                raise AckMismatch("CALL_AUTH_REQUEST 缺 items 或 items 为空")
+            # P1-1：重复 ticket / 类型错误 / 缺 ticket 全部在异常域内（原代码在 try 外会漏 CMD8）
+            by_ticket = {}
+            for it in items:
+                tk = int(it["position_ticket"])   # KeyError/TypeError/ValueError → 统一拒绝
+                if tk in by_ticket:
+                    raise AckMismatch(f"CALL_AUTH_REQUEST 重复 ticket={tk}")
+                by_ticket[tk] = it
+            if len(by_ticket) != len(self.result.intents):
+                raise AckMismatch(
+                    f"CALL_AUTH_REQUEST item 数不符: {len(by_ticket)} != {len(self.result.intents)}")
+            # GPT P0-3：逐 ticket 核验真实身份字段。grant_seq/epoch/lease 逐票不同，不得再用批次 max。
+            # 任何一张字段不匹配 → 整批 fail-closed，明确下发 CALL_AUTH_REJECTED（P1-2）。
             for ti in self.result.intents:
                 it = by_ticket.get(ti.ticket)
                 if it is None:
@@ -316,14 +335,18 @@ class BatchLinkController:
             # GPT P0-1：批次级原子授权——一个 BEGIN IMMEDIATE 内整批校验+整批 0→1，
             # 任一失败整批回滚（不会留部分已授权状态）；与 EMERGENCY 争用同一把 DB 锁。
             # GPT三轮 P1-3：最终授权条件全部在此原子事务内完成（六元/grant/fence/epoch/
-            # intent_state/call_attempted=0 + rowcount 总数==批次数）。事务提交成功即权威,
-            # 调用权已消耗。不再做提交后的 assert_call_authorized 二次查询——它会制造
-            # "事务已提交却按回滚处理"的状态矛盾（提交后失败不可能是回滚, 只能是外部篡改）。
+            # intent_state/call_attempted=0 + rowcount 总数==批次数）。事务提交成功即权威。
             self.handoff.mark_call_attempted_batch(self.result.intents)
-        except (CallAttemptRejected, FenceRejected, StaleLeaseRejected, AckMismatch) as ex:
-            # P1-2：事务内校验/裁决失败 → 整批已回滚（一张调用权都没消耗），明确下发
-            # CALL_AUTH_REJECTED(8)，EA 冻结且不重试。此处异常只来自事务提交前。
-            self._raise_call_auth_rejected()
+            # 事务提交成功即权威，调用权已消耗（整批 0→1 全部生效）。
+        except Exception as ex:
+            # GPT四轮 P1-1：任何异常都必须有明确归宿，不允许 EA 永久等待。
+            if identifiable:
+                # 确认是本批请求：整批未消耗调用权（事务失败会回滚），明确下发 CMD8
+                self._raise_call_auth_rejected()
+            else:
+                # 无法确认请求身份：不误伤其他批，worker 侧冻结 + 记录，绝不自行重试
+                self.result.rejected = True
+                self.result.reject_reason = f"unidentifiable CALL_AUTH_REQUEST: {type(ex).__name__}: {ex}"
             raise
         # 事务已提交：调用权全部消耗，只有此刻才允许下发 CALL_AUTHORIZED。
         self.result.two_step_ok = True
