@@ -366,3 +366,18 @@ state 篡改而 body 不变 / batch/expected/count 篡改 / 字段损坏与非�
 合法规范字段仍接受 / SimEA 整数 state+FNV checksum 同构实测 + FNV 参考实现比对。
 MQL5 严格解析以 `f3_link_ea_check.py` L 组源码断言覆盖。
 真机 MT5 WAL 八场景 A~H、Live 实单仍 **未执行**（见 `f3_wal_restart_mt5.md`、`F3_第五轮整改报告.md`）。
+
+---
+
+## 12. 第六轮增补（GPT 复核 4c41f57，EA v2.40）
+
+### 12.1 WAL 异常行整批拒绝（最后一项源码修复）
+
+- 删除 `WalValidateFile()` 中的 `if(StringLen(line) < 8) continue;`：短行不再被跳过。
+- 新增独立 `WalValidateRecord(line, batch, f[])`：空行/短行/字段数≠9/非法数字/混批一律
+  整批返回 false；每一条实际读取的数据行都必须完整合法，不允许跳过、修补或自动补齐。
+- checksum 算法、头部原始文本重组、原子替换、WAL/TMP 崩溃窗口检测均不变（协议未改）。
+- SimEA 新增同构 `_wal_validate_record()`，两端对异常行的拒绝规则完全一致。
+- 测试 `test_f3_gpt5.py` 新增 W1~W10（含核心缺陷 W6：合法 WAL 末尾追加短垃圾行必须拒绝，
+  重启进入 UNKNOWN_CORRUPT_WAL + FROZEN）。
+- 真机 MT5 八场景 A~H 仍需独立实测，SimEA / pytest 不代替真机。

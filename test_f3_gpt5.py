@@ -394,7 +394,7 @@ def test_g5_mql5_strict_numeric_source_rules():
     """P1-2 + P2：MQL5 v2.30 源码铁律——严格数字解析 + 整数 state + 原始字段 checksum。"""
     src = open(os.path.join(os.path.dirname(__file__), "XCAT_F3_LinkExecutor.mq5"),
                encoding="utf-8").read()
-    assert '#property version   "2.30"' in src
+    assert '#property version   "2.40"' in src
     assert "bool WalParseUInt(string s, ulong &out)" in src
     assert "bool WalParseInt(string s, long &out)" in src
     assert "bool WalParseSmall(string s, int maxVal, int &out)" in src
@@ -404,3 +404,138 @@ def test_g5_mql5_strict_numeric_source_rules():
     assert 'string head = "WAL2|" + hf[1] + "|" + hf[2] + "|" + hf[3] + "|" + hf[4] + "|"' in src
     # state 整数编码
     assert "#define WAL_ST_GRANTED" in src and "#define WAL_ST_SUBMITTED" in src
+
+
+# ============================================================ GPT六轮 P2：W1~W10 异常行整批拒绝
+# 缺陷背景：MQL5 WalValidateFile 旧代码 `if(StringLen(line) < 8) continue;` 会跳过短行
+# 且不纳入 checksum body；在合法 WAL 末尾追加短垃圾行仍可能通过校验。本组专门验证：
+# 任何空行/短行/字段数≠9/尾部垃圾行都导致整批拒绝，SimEA 与 MQL5 规则一致。
+
+def _wal_path_for(tmp_path, name="w6.wal"):
+    return str(tmp_path / name)
+
+
+def _new_simea(wal):
+    """构造一个仅用于 WAL 解析测试的 SimEA 实例（channel 不需要实际运转）。"""
+    return SimEA(BatchChannel(MemoryBackend()), verbose=False, wal_path=wal)
+
+
+def _wal_rejected(wal, batch_id):
+    return _new_simea(wal)._wal_validate(wal, batch_id) is None
+
+
+def test_g6_w1_valid_wal_accepted(tmp_path):
+    """W1：完全合法的 WAL 必须接受（防止过度拒绝把正常恢复也挡掉）。"""
+    wal = _wal_path_for(tmp_path, "w1.wal")
+    write_wal(wal, make_wal("g6-w1", "GRANTED", good_rows(2)))
+    ea = _new_simea(wal)
+    st = ea.simulate_restart("g6-w1")
+    assert st != "UNKNOWN_CORRUPT_WAL", st
+    loaded = ea._wal_load("g6-w1")
+    assert loaded is not None and loaded[0] == "GRANTED" and len(loaded[1]) == 2
+
+
+def test_g6_w2_empty_line_in_middle_rejected(tmp_path):
+    """W2：WAL 中间出现空行 → 整批拒绝。"""
+    wal = _wal_path_for(tmp_path, "w2.wal")
+    good = make_wal("g6-w2", "GRANTED", good_rows(2))
+    lines = good.splitlines()
+    lines.insert(1, "")  # 中间插入空行
+    write_wal(wal, "\n".join(lines) + "\n")
+    assert _new_simea(wal)._wal_validate(wal, "g6-w2") is None
+
+
+def test_g6_w3_short_line_in_middle_rejected(tmp_path):
+    """W3：WAL 中间出现短行 → 整批拒绝（不再跳过）。"""
+    wal = _wal_path_for(tmp_path, "w3.wal")
+    lines = make_wal("g6-w2", "GRANTED", good_rows(2)).splitlines()
+    lines.insert(1, "x")  # 1 字节短行
+    write_wal(wal, "\n".join(lines) + "\n")
+    assert _new_simea(wal)._wal_validate(wal, "g6-w2") is None
+
+
+def test_g6_w4_less_than_nine_fields_rejected(tmp_path):
+    """W4：少于 9 字段 → 整批拒绝。"""
+    wal = _wal_path_for(tmp_path, "w4.wal")
+    good = make_wal("g6-w4", "GRANTED", good_rows(2))
+    lines = good.splitlines()
+    # 保留合法 checksum（覆盖原始两行），把其中一行字段删到 8 个 → 字段数校验层必须拒绝
+    broken = "|".join(lines[1].split("|")[:8])
+    lines[1] = broken
+    write_wal(wal, "\n".join(lines) + "\n")
+    assert _new_simea(wal)._wal_validate(wal, "g6-w4") is None
+
+
+def test_g6_w5_more_than_nine_fields_rejected(tmp_path):
+    """W5：多于 9 字段 → 整批拒绝。"""
+    wal = _wal_path_for(tmp_path, "w5.wal")
+    lines = make_wal("g6-w5", "GRANTED", good_rows(2)).splitlines()
+    lines[1] = lines[1] + "|extra"
+    write_wal(wal, "\n".join(lines) + "\n")
+    assert _new_simea(wal)._wal_validate(wal, "g6-w5") is None
+
+
+def test_g6_w6_valid_wal_append_short_garbage_rejected(tmp_path):
+    """W6（本次核心缺陷）：合法 WAL 末尾追加短垃圾行 x → 必须拒绝，不得跳过恢复。"""
+    wal = _wal_path_for(tmp_path, "w6.wal")
+    good = make_wal("g6-w6", "GRANTED", good_rows(2))
+    write_wal(wal, good + "x\n")  # 保留合法 checksum + 合法两行，末尾追加 'x'
+    # 逐行校验必须拒绝（SimEA 的 splitlines 会把它当一条非 9 字段记录）
+    assert _new_simea(wal)._wal_validate(wal, "g6-w6") is None
+    # 端到端重启也必须进入 UNKNOWN/FROZEN，不得恢复 GRANTED
+    ea = _new_simea(wal)
+    st = ea.simulate_restart("g6-w6")
+    assert st == "UNKNOWN_CORRUPT_WAL", st
+    assert ea.unknown_recovering is True and ea.frozen is True
+
+
+def test_g6_w7_valid_wal_append_empty_line_rejected(tmp_path):
+    """W7：合法 WAL 末尾追加空行 → 整批拒绝。"""
+    wal = _wal_path_for(tmp_path, "w7.wal")
+    good = make_wal("g6-w7", "GRANTED", good_rows(2))
+    write_wal(wal, good + "\n")
+    assert _new_simea(wal)._wal_validate(wal, "g6-w7") is None
+
+
+def test_g6_w8_valid_wal_append_illegal_numeric_rejected(tmp_path):
+    """W8：合法 WAL 末尾追加一条含非法数字的记录 → 整批拒绝。"""
+    wal = _wal_path_for(tmp_path, "w8.wal")
+    lines = make_wal("g6-w8", "GRANTED", good_rows(2)).splitlines()
+    bad = lines[1].replace("|6101|", "|61x1|", 1)
+    lines.append(bad)
+    write_wal(wal, "\n".join(lines) + "\n")
+    assert _new_simea(wal)._wal_validate(wal, "g6-w8") is None
+
+
+def test_g6_w9_modified_header_rejected(tmp_path):
+    """W9：修改 header（batch/state/expected/count）但不动 checksum → 拒绝。"""
+    wal = _wal_path_for(tmp_path, "w9.wal")
+    good = make_wal("g6-w9", "GRANTED", good_rows(2))
+    lines = good.splitlines()
+    lines[0] = lines[0].replace("|1|2|2|", "|5|2|2|", 1)  # state GRANTED(1) → SUBMITTED(5)
+    write_wal(wal, "\n".join(lines) + "\n")
+    assert _new_simea(wal)._wal_validate(wal, "g6-w9") is None
+
+
+def test_g6_w10_modified_record_without_checksum_rejected(tmp_path):
+    """W10：修改记录内容但不更新 checksum → 拒绝。"""
+    wal = _wal_path_for(tmp_path, "w10.wal")
+    lines = make_wal("g6-w10", "GRANTED", good_rows(2)).splitlines()
+    lines[1] = lines[1].replace("9101", "9999", 1)  # identifier 篡改
+    write_wal(wal, "\n".join(lines) + "\n")
+    assert _new_simea(wal)._wal_validate(wal, "g6-w10") is None
+
+
+def test_g6_mql5_no_short_line_skip_and_wal_validate_record():
+    """MQL5 源码铁律（v2.40）：删除短行 skip；每条数据行必须走 WalValidateRecord。"""
+    src = open(os.path.join(os.path.dirname(__file__), "XCAT_F3_LinkExecutor.mq5"),
+               encoding="utf-8").read()
+    assert '#property version   "2.40"' in src
+    # 旧的短行跳过逻辑必须删除
+    assert "if(StringLen(line) < 8) continue;" not in src
+    # 新增独立单行校验函数
+    assert "bool WalValidateRecord(const string line, const string batch, string &f[])" in src
+    assert "if(StringLen(line) == 0) return(false);" in src
+    assert "if(cnt != 9) return(false);" in src
+    # 校验循环中每条实际读取行都调用 WalValidateRecord，失败即整批返回 false
+    assert "if(!WalValidateRecord(line, hf[1], f)) { FileClose(fh); return(false); }" in src

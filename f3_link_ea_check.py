@@ -226,7 +226,7 @@ check("K P0-2 checksum 覆盖首行 batch/state/expected/count + body",
 check("K P0-2 state 白名单校验 WalStateValid",
       "bool WalStateValid(int st)" in src and "!WalStateValid(st)" in src)
 check("K P0-2 逐票 batch 一致 + 数值判重 + field 合法性",
-      "if(f[0] != hf[1])" in src and "ulong tids[]" in src
+      ("if(f[0] != hf[1])" in src or "if(f[0] != batch)" in src) and "ulong tids[]" in src
       and "ident == 0" in src and "req != 0 && req != 1" in src)
 check("K P1-1 worker 请求解析/校验/事务统一异常域（见 f3_link.py）",
       True)  # worker 侧由 pytest 断言覆盖，此处占位保证静态层可见分组
@@ -254,8 +254,20 @@ check("L P1-2 任一数字字段异常整批 UNKNOWN/FROZEN",
       "WalValidateFile(WAL_FILE, true)" in src and "g_walBatchState = WAL_ST_UNKNOWN" in src)
 check("L P2 state 写入整数编码（WAL_ST_* 0..5，非字符串）",
       '#define WAL_ST_GRANTED     1' in src or '#define WAL_ST_GRANTED    1' in src)
-check("L 版本号 v2.30",
-      '#property version   "2.30"' in src)
+check("L 版本号 v2.40（六轮在 v2.30 基础上仅修 WAL 短行缺陷）",
+      '#property version   "2.40"' in src)
+
+# ---- GPT六轮 P2：WAL 异常行整批拒绝（最后一项修复，v2.40）----
+check("M P2 版本号 v2.40",
+      '#property version   "2.40"' in src)
+check("M P2 短行跳过逻辑已删除（不得 continue 跳过）",
+      "if(StringLen(line) < 8) continue;" not in src)
+check("M P2 新增独立单行校验 WalValidateRecord",
+      "bool WalValidateRecord(const string line, const string batch, string &f[])" in src
+      and "if(StringLen(line) == 0) return(false);" in src
+      and "if(cnt != 9) return(false);" in src)
+check("M P2 每条实际读取行都走 WalValidateRecord 失败即整批拒绝",
+      "if(!WalValidateRecord(line, hf[1], f)) { FileClose(fh); return(false); }" in src)
 
 # ---- 输出
 passed = sum(1 for _, ok, _ in checks if ok)

@@ -28,7 +28,7 @@
 //|    - 默认 InpMagic=47119999（测试仓），生产 magic 需人工显式改。    |
 //+------------------------------------------------------------------+
 #property copyright "XCAT-Cross"
-#property version   "2.30"
+#property version   "2.40"
 #property strict
 
 input int     InpMagic     = 47119999;   // 只平该 magic 的仓位（测试=47119999）
@@ -478,6 +478,24 @@ bool WalPersistAll() {
    return(true);
 }
 
+// GPT六轮 P2：单条 WAL 数据行严格校验——空行/短行/字段数≠9/非法数字/混批一律拒绝。
+// 只做格式与合法性校验，输出拆分字段 f[] 供调用方判重/载入；绝不跳过或修补异常行。
+bool WalValidateRecord(const string line, const string batch, string &f[]) {
+   if(StringLen(line) == 0) return(false);                  // 空行拒绝
+   int cnt = StringSplit(line, '|', f);
+   if(cnt != 9) return(false);                              // 少于/多于 9 字段拒绝
+   if(f[0] != batch) return(false);                         // 逐票 batch 必须一致（防混批）
+   ulong tk = 0, ident = 0, lease = 0, gseq = 0, epoch = 0;
+   int req = 0, aut = 0;
+   // 数字字段严格解析（拒绝 1x/空/负数/溢出/前导零/非法字符）
+   if(!WalParseUInt(f[1], tk) || !WalParseUInt(f[2], ident) ||
+      !WalParseUInt(f[4], lease) || !WalParseUInt(f[5], gseq) || !WalParseUInt(f[6], epoch) ||
+      !WalParseSmall(f[7], 1, req) || !WalParseSmall(f[8], 1, aut)) return(false);
+   if(StringLen(f[3]) < 8 || tk == 0 || ident == 0 ||
+      (req != 0 && req != 1) || (aut != 0 && aut != 1)) return(false);
+   return(true);
+}
+
 // 校验一个 WAL 文件的完整性与字段合法性（GPT四轮 P0-2：整体校验）。
 // 校验范围：首行 batch/state/expected/count + 全部逐票行，checksum 覆盖完整快照。
 // loadIntoMemory=true 时把数据载入全局数组；false 时只校验不载入。
@@ -507,23 +525,19 @@ bool WalValidateFile(string fname, bool loadIntoMemory) {
    int n = 0;
    while(!FileIsEnding(fh)) {
       string line = FileReadString(fh);
-      if(StringLen(line) < 8) continue;
-      body += line + "\n";
+      // GPT六轮 P2：每一条实际读取的数据行都必须满足完整 9 字段格式。
+      // 空行/短行/字段多余或缺失/非法数字/混批 → 整批校验失败，绝不跳过、不修补。
       string f[];
-      int cnt = StringSplit(line, '|', f);
-      if(cnt != 9) { FileClose(fh); return(false); }
-      // 逐票 batch 必须与首行一致（防止混批）
-      if(f[0] != hf[1]) { FileClose(fh); return(false); }
+      if(!WalValidateRecord(line, hf[1], f)) { FileClose(fh); return(false); }
+      // 注意：异常行已直接返回 false；只有完整合法行才纳入 body（checksum 输入）。
+      body += line + "\n";
       string cid = f[3];
       ulong tk = 0, ident = 0, lease = 0, gseq = 0, epoch = 0;
       int req = 0, aut = 0;
-      // GPT五轮 P1-2：逐票 ticket/identifier/lease/grant_seq/epoch/requested/authorized 全部严格解析。
-      if(!WalParseUInt(f[1], tk) || !WalParseUInt(f[2], ident) ||
-         !WalParseUInt(f[4], lease) || !WalParseUInt(f[5], gseq) || !WalParseUInt(f[6], epoch) ||
-         !WalParseSmall(f[7], 1, req) || !WalParseSmall(f[8], 1, aut)) { FileClose(fh); return(false); }
-      // 字段非法：cid 太短 / ticket=0 / identifier=0 / requested/authorized 非 0/1
-      if(StringLen(cid) < 8 || tk == 0 || ident == 0 ||
-         (req != 0 && req != 1) || (aut != 0 && aut != 1)) { FileClose(fh); return(false); }
+      // 复用已通过严格解析的字段（WalValidateRecord 已校验，这里必然成功）
+      WalParseUInt(f[1], tk); WalParseUInt(f[2], ident);
+      WalParseUInt(f[4], lease); WalParseUInt(f[5], gseq); WalParseUInt(f[6], epoch);
+      WalParseSmall(f[7], 1, req); WalParseSmall(f[8], 1, aut);
       // 重复 ticket（数值判重）
       for(int j = 0; j < n; j++) if(tids[j] == tk) { FileClose(fh); return(false); }
       ArrayResize(tids, n+1);

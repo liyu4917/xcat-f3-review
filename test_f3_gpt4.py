@@ -348,7 +348,7 @@ def test_g4_source_mql5_atomic_replace_and_full_checksum():
     """MQL5 v2.30 源码铁律：真正原子替换 + 完整快照 checksum + state 白名单。"""
     src = open(os.path.join(os.path.dirname(__file__), "XCAT_F3_LinkExecutor.mq5"),
                encoding="utf-8").read()
-    assert "#property version   \"2.30\"" in src
+    assert "#property version   \"2.40\"" in src
     assert "bool   MoveFileExW(string lpExisting, string lpNew, uint dwFlags);" in src
     assert "MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH" in src
     assert "FileIsExist(WAL_FILE) && !FileDelete(WAL_FILE)" not in src

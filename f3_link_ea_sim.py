@@ -255,6 +255,30 @@ class SimEA:
         except Exception:
             return False
 
+    @staticmethod
+    def _wal_validate_record(line: str, batch_id: str):
+        """GPT六轮 P2：与 MQL5 WalValidateRecord 同构的单行严格校验。
+        空行/短行/字段数≠9/非法数字/混批 → None（整批拒绝，不跳过不修补）。
+        合法 → 返回字段数组 f[]。"""
+        if not line:
+            return None
+        f = line.split("|")
+        if len(f) != 9 or f[0] != batch_id:
+            return None
+        cid = f[3]
+        if not cid or len(cid) < 8:
+            return None
+        nums = []
+        for idx in (1, 2, 4, 5, 6, 7, 8):
+            v = SimEA._wal_uint(f[idx])
+            if v is None:
+                return None
+            nums.append(v)
+        tk, ident, lease, gseq, epoch, req, aut = nums
+        if tk == 0 or ident == 0 or req not in (0, 1) or aut not in (0, 1):
+            return None
+        return f
+
     def _wal_validate(self, path: str, batch_id: str):
         """校验一个 WAL 文件（与 MQL5 WalValidateFile 同构）。
         返回 (state_str, rows) 或 None（任意头部/字段异常 → 整批拒绝）。"""
@@ -287,19 +311,15 @@ class SimEA:
             rows = []
             seen = set()
             for line in lines[1:]:
-                fl = line.split("|")
-                if len(fl) != 9 or fl[0] != batch_id:          # 逐票 batch 一致（防混批）
-                    return None
-                tk = self._wal_uint(fl[1]); ident = self._wal_uint(fl[2])
-                lease = self._wal_uint(fl[4]); gseq = self._wal_uint(fl[5])
-                epoch = self._wal_uint(fl[6]); req = self._wal_uint(fl[7]); aut = self._wal_uint(fl[8])
-                if None in (tk, ident, lease, gseq, epoch, req, aut):
+                # GPT六轮 P2：每条实际读取的数据行都走与 MQL5 同构的显式单行校验。
+                # 空行/短行/字段数≠9/非法数字/混批 → 整批拒绝，绝不跳过或修补。
+                fl = self._wal_validate_record(line, batch_id)
+                if fl is None:
                     return None
                 cid = fl[3]
-                if not cid or len(cid) < 8 or tk == 0 or ident == 0:
-                    return None
-                if req not in (0, 1) or aut not in (0, 1):
-                    return None
+                tk = int(fl[1]); ident = int(fl[2])
+                lease = int(fl[4]); gseq = int(fl[5]); epoch = int(fl[6])
+                req = int(fl[7]); aut = int(fl[8])
                 if tk in seen:                                 # 数值判重
                     return None
                 seen.add(tk)
