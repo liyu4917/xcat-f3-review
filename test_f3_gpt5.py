@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-F3 方案 C · GPT 第五轮（公开仓库 main @ c1e64e0）整改验收
+F3 方案 C · GPT 第五轮（基线公开仓库 main @ c1e64e0，交付 commit @ 2e3b7db）整改验收
 
 对应 GPT 第五轮的 2 P1 + 2 P2：
   P1-1 Worker 异常处理覆盖所有入口（req is None / 类型 / batch_id / 身份识别全在 try 内）；
