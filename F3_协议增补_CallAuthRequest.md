@@ -140,3 +140,82 @@ worker                                   EA(MQL5)                      DB
 - F0 §6.4 追加 `11=CALL_AUTH_REQUEST`（方向 EA→worker）。
 - F0 §7.1 时序图按本文件 §4 更新；§5.4 单事务重授权不变。
 - 版本记录 + 针对性重新冻结；**不重写 F0 全文，不动 F1/F2，不动快车道 v1**。
+
+---
+
+## 8. GPT 最终整改增补（方案 C · 二轮复核，2026-12-12）
+
+> 对应 GPT《F3 方案 C 最终整改任务书》。不推翻 §1–§7，只补齐批次原子性、逐票绑定、
+> EA 本地持久化与命令可靠性。以下各条均为正式协议约束。
+
+### 8.1 P0-1 批次授权单一原子事务
+
+- 调用权消耗**不再逐 ticket 分别提交**，改为一个 `BEGIN IMMEDIATE` 覆盖整批：
+  1. 验证批次数与冻结快照一致；
+  2. 逐张校验 lease 六元（position_identifier/batch/lease_version/max_grant_seq/owner_state）、
+     GRANT 状态、fence=`NORMAL`+epoch、intent_state=`COMMITTED`、call_attempted=0；
+  3. 全部通过后同事务逐张条件更新 `call_attempted 0→1`（`WHERE call_attempted=0`）；
+  4. `rowcount` 总和必须等于批次数，否则抛异常；
+  5. 全部成功才提交；任一张失败 → **整批回滚，一张调用权也不消耗**。
+- **EMERGENCY 与本事务争用同一把 DB 写锁**（单写者串行化），先提交者赢：
+  - EMERGENCY 先提交 → 整批在 fence 校验处拒绝，全部回滚；
+  - 批次授权先提交 → 整批成为在途，只核对、不重发、不生成第二个 intent。
+- DB 接口：`Repo.mark_intents_call_attempted_batch(batch_id, terminal_id, items, hook=None)`。
+  `hook` 仅供测试在第 N 张更新前注入 EMERGENCY 验证整批回滚，生产不传。
+
+### 8.2 P0-2 EA intent 本地持久化（WAL）
+
+- EA 在 `EXECUTE_BATCH` 生成每张 ticket 的 `client_intent_id` 后，立即写入本地 WAL 文件
+  `xcat_f3_intent_wal.csv` 并 `FileFlush` 落盘。每行字段：
+  `batch|ticket|position_identifier|client_intent_id|lease_version|grant_seq|emergency_epoch|requested|authorized`。
+- GRANT 逐票字段落定、CALL_AUTH_REQUEST 发出、CALL_AUTHORIZED 消费后，均更新 WAL 并落盘。
+- **EA 重启先恢复原 intent**：按 WAL 原样恢复 `client_intent_id`，**绝不重新生成**。
+- 若存在 `requested=1 且 authorized=0` 的在途票 → 状态 `UNKNOWN / IN_FLIGHT_RECONCILING`：
+  **不重发 CALL_AUTH_REQUEST、不重新授权、不重复下单**；只接受 worker 对账或重下发。
+- 恢复"是否可继续授权"的唯一条件：能证明原调用权未消耗；否则一律 fail-closed。
+
+### 8.3 P0-3 逐 ticket 完整身份绑定
+
+- **禁止** `position_identifier = position_ticket` 的联调简化。EA 保存并上报真实
+  `position_identifier`（live 时取 `POSITION_IDENTIFIER`，与 `InpMagic` 隔离校验并用）。
+- `XCBatchTicket` 在 F0 §6.3 既有字段之后追加 4 个 F3 增补字段（双端 pack=1 对齐）：
+  `f3_grant_seq` / `f3_lease_version` / `f3_emergency_epoch` / `f3_client_intent_id[36]`。
+  GRANT 与 CALL_AUTHORIZED 逐票携带各自真值。**不得假定整批 grant_seq/lease_version/emergency_epoch 相同。**
+- 请求帧（ACK 11，复用 `XCAckItem`）逐票携带真实 identifier/grant_seq/lease_version/
+  emergency_epoch/client_intent_id；worker 逐票与 DB 核对，任一不符 → 整批拒绝。
+- 授权帧（CMD 7）逐票携带 f3_* 字段；EA 逐票与本地 WAL 核对，**任何一张不匹配 → 整批拒绝执行**。
+- header 中的 `grant_seq/emergency_epoch/lease_version` 仍为批次值（=max，兼容既有读端），
+  但安全裁决以逐票 f3_* 为准。
+
+### 8.4 P1-1 批次临界点预检
+
+- 保留一次 `CALL_AUTH_REQUEST` 的批次语义（不改为逐单请求）。
+- EA 发请求前对冻结快照**整批预检**：逐票确认持仓存在（非 dry-run）、magic=`InpMagic`、
+  `POSITION_IDENTIFIER` 与本地 WAL 一致、intent 完整、已随 GRANT 落定；
+  **全部通过才发一次请求**，任一失败整批不发（fail-closed）。
+- 预检函数在真机 MQL5 EA 为 `PreflightBatch()`，在模拟器为 `SimEA.preflight_batch()`。
+
+### 8.5 P1-2 拒绝消息与状态闭环
+
+- DB 校验/裁决失败（fence 不符、六元不符、intent 状态不符、重复授权、字段不匹配）
+  → worker **明确下发 `CMD 8 CALL_AUTH_REJECTED`**，不留 EA 空等。
+- EA 收到 CMD 8 → 冻结本批、不下单、**不自行重试**。
+- 批次事务失败后：若确认所有 ticket 均未消耗调用权，可重新进入授权流程；
+  若已有调用权消耗记录（在途）→ 进入 UNKNOWN，禁止重试。
+
+### 8.6 P1-3 命令可靠性边界（维持 §5 不变并明确）
+
+- CMD/ACK 单请求、单响应，`generation` 与 `command_seq`/`result_seq` 单调；
+  读端双读防撕裂 + checksum；旧序号帧丢弃。
+- `command_seq` / `result_seq` 跨进程重启按时间戳/共享内存现值接续，不归零重来
+  （真机 dry-run 三处修复：`item 清零 / result_seq 恢复 / command_seq 时间戳起点`）。
+- CMD 单槽 + "写→等 ACK→再写下一条" 的请求-确认节奏；EMERGENCY 高优先级任意时刻可写，
+  EA 以 command_seq 最大者裁决。序号只能识别旧消息，不能证明送达——
+  故授权提交后 worker 崩溃按 UNKNOWN 处理，一律不重发。
+
+### 8.7 验收映射（11 项）
+
+见 `test_f3_acceptance.py`：acc1 批次原子回滚、acc2 急停竞争、acc3 逐票 grant_seq、
+acc4 混合 lease、acc5 identifier≠ticket、acc6 EA 重启恢复、acc7 worker 崩溃 UNKNOWN、
+acc8 拒绝送达、acc9 CMD 覆盖、acc10 重复授权、acc11 30 票完整执行。
+四类证据（模拟 / 跨进程 / EA 编译 / MT5 真机）分别出证，互不替代。

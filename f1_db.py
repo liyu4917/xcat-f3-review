@@ -779,6 +779,71 @@ class Repo:
                 "WHERE batch_id=? AND terminal_id=? AND position_ticket=? AND lease_version=?",
                 (SS_CALL_AUTHORIZED, now, batch_id, terminal_id, ticket, lease_version))
 
+    def mark_intents_call_attempted_batch(self, batch_id, terminal_id, items, hook=None) -> int:
+        """GPT P0-1：批次级原子调用授权（整批全成功或整批回滚）。
+
+        一个 BEGIN IMMEDIATE 内逐张：六元+GRANT+fence NORMAL+epoch 校验、intent 状态校验、
+        call_attempted 0->1 条件更新；全部 rowcount=1 才提交，任一张失败整批回滚。
+        EMERGENCY 与本方法争用同一个 db.tx()（RLock+BEGIN IMMEDIATE），先提交者赢。
+
+        items: [{ticket, client_intent_id, grant_seq, emergency_epoch, identifier, lease_version}, ...]
+        hook(cur, index): 仅测试注入用——在第 index 张更新前调用，可在同一事务内模拟
+                          中途 EMERGENCY（用于验证 30 张全部回滚）。生产不传。
+        返回：更新的 ticket 数（== len(items) 才提交）。
+        """
+        if not items:
+            raise CallAttemptRejected("empty batch")
+        with self.db.tx() as cur:
+            # 终端级 fence 先校验一次；每张 _verify_grant 内还会再读（hook 注入后逐张重校验）
+            fence0 = self._read_fence(cur, terminal_id)
+            if (fence0 is None or fence0["emergency_state"] != FENCE_NORMAL):
+                raise FenceRejected("fence not NORMAL at batch authorize")
+            total = 0
+            now = self.clock()
+            for idx, it in enumerate(items):
+                ticket = int(it["ticket"])
+                cid = it["client_intent_id"]
+                gseq = int(it["grant_seq"])
+                epoch = int(it["emergency_epoch"])
+                ident = int(it["identifier"])
+                lv = int(it["lease_version"])
+                # 每张都完整重校验（含 fence），保证 hook 中途注入能被下一张检测到
+                self._verify_grant(cur, terminal_id, ticket, ident, batch_id, lv, gseq, epoch)
+                fence = self._read_fence(cur, terminal_id)
+                if (fence is None or fence["emergency_state"] != FENCE_NORMAL
+                        or int(fence["emergency_epoch"]) != epoch):
+                    raise FenceRejected(f"fence advanced before batch call authorization (ticket={ticket})")
+                intent = cur.execute(
+                    "SELECT * FROM batch_close_submit_intents "
+                    "WHERE batch_id=? AND terminal_id=? AND position_ticket=? AND client_intent_id=?",
+                    (batch_id, terminal_id, ticket, cid)).fetchone()
+                if not intent:
+                    raise CallAttemptRejected(f"no intent for ticket={ticket}")
+                if (intent["intent_state"] != IS_COMMITTED
+                        or int(intent["call_attempted"]) != 0
+                        or int(intent["grant_seq"]) != gseq
+                        or int(intent["emergency_epoch"]) != epoch
+                        or int(intent["lease_version"]) != lv):
+                    raise CallAttemptRejected(f"intent state/epoch/六元 mismatch ticket={ticket}")
+                # 测试钩子：在第 idx 张更新前注入（如第 11 张时升级 fence）
+                if hook is not None:
+                    hook(cur, idx)
+                cur.execute(
+                    "UPDATE batch_close_submit_intents SET call_attempted=1, intent_state=?, call_authorized_at_ms=? "
+                    "WHERE batch_id=? AND terminal_id=? AND position_ticket=? AND client_intent_id=? "
+                    "AND call_attempted=0",
+                    (IS_CALL_AUTHORIZED, self.clock(), batch_id, terminal_id, ticket, cid))
+                if cur.rowcount != 1:
+                    raise CallAttemptRejected(f"call attempt already consumed ticket={ticket}")
+                cur.execute(
+                    "UPDATE batch_close_tickets SET submit_state=?, updated_at_ms=? "
+                    "WHERE batch_id=? AND terminal_id=? AND position_ticket=? AND lease_version=?",
+                    (SS_CALL_AUTHORIZED, self.clock(), batch_id, terminal_id, ticket, lv))
+                total += 1
+            if total != len(items):
+                raise CallAttemptRejected(f"batch authorized {total} != {len(items)}")
+            return total
+
     def assert_call_authorized(self, batch_id, terminal_id, ticket, client_intent_id) -> bool:
         """EA 下单前的最后一道：只有 call_attempted=1 才返回 True。"""
         row = self.db.query_one(

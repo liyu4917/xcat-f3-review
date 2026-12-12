@@ -1,0 +1,369 @@
+# -*- coding: utf-8 -*-
+"""
+F3 联调 · 模拟从端执行 EA（独立进程，真实读写共享内存）
+
+用 F2 的 CommandReader / AckWriter 模拟 MQL5 EA 侧逻辑：
+  - EXECUTE_BATCH → 生成每 ticket 的 client_intent_id，回 ACK_PERSISTED
+  - GRANT         → 持久化 grant（含签发时 emergency_epoch），回 ACK_GRANTED
+  - CALL_AUTHORIZED（=7）→ 只有收到它才 "下单"，回 ACK_RESULT（terminal_request_id）
+  - EMERGENCY_NOTICE → FROZEN，旧 grant 不复活，回 ACK_FENCE_REJECT
+  - command_seq 旧序号拒绝；未授权绝不产生 ACK_RESULT
+
+安全不变量（与真机 MQL5 EA 一致，按 GPT 方案 C 整改）：
+  1. client_intent_id 由 "EA" 生成（本模拟器 uuid4）；
+  2. EA 到"下单临界点"才主动发 ACK_CALL_AUTH_REQUEST(11)（调用权消耗由 EA 触发）；
+  3. 只有收到 CALL_AUTHORIZED 且逐条核验绑定字段匹配才 "下单"（orders_placed 计数）；
+  4. EMERGENCY 后冻结，旧 grant 失效，绝不发请求、绝不下单；
+  5. 同一 intent 的 CALL_AUTH_REQUEST/CALL_AUTHORIZED 只认一次（重复不下单）。
+
+两种运行方式：
+  A) 跨进程实测（补 F2 WindowsBackend 缺口）：worker 用 WindowsBackend 创建映射，
+     本进程用 WindowsBackend(open) 打开同名 Global 映射，真实跨进程收发。
+  B) 同进程回环（test_f3_link.py 用 MemoryBackend 直接驱动，无子进程）。
+
+本文件主入口用于方式 A；方式 B 由 test_f3_link.py 直接 import SimEA 类。
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+import uuid
+
+from f2_shm_channel import (
+    WindowsBackend, MemoryBackend, BatchChannel,
+    CommandReader, AckWriter, ShmError,
+)
+from xc_batch_shm import (
+    CMD_EXECUTE_BATCH, CMD_GRANT, CMD_REVOKE, CMD_EMERGENCY_NOTICE,
+    ACK_RECEIVED, ACK_PERSISTED, ACK_GRANTED, ACK_RESULT, ACK_FENCE_REJECT,
+)
+from f3_link import (
+    CMD_CALL_AUTHORIZED, CMD_CALL_AUTH_REJECTED, ACK_CALL_AUTH_REQUEST,
+)
+
+CMD_WAIT_MS = 20
+
+
+class SimEA:
+    """模拟 EA 状态机：读命令、回 ACK；只有 CALL_AUTHORIZED 才下单。"""
+
+    def __init__(self, channel: BatchChannel, verbose: bool = False):
+        self.ch = channel
+        self.verbose = verbose
+        self.cr = CommandReader(channel.cmd_region)
+        self.aw = AckWriter(channel.backend, channel.ack_region, channel.event)
+        self.last_seq = -1
+        self.frozen = False
+        self.grant = None            # (batch_id, grant_seq, emergency_epoch)
+        self.grant_lease: dict[tuple[str, int], int] = {}  # (batch_id, ticket) -> lease_version
+        self.intents: dict[tuple[str, int], str] = {}  # (batch_id, ticket) -> client_intent_id
+        # GPT P0-2/P0-3：逐票身份绑定（模拟 EA 本地持久化 WAL），不再用 identifier=ticket
+        self.intent_identity: dict[tuple[str, int], dict] = {}  # (bid,tk) -> {identifier,lease,grant_seq,epoch,cid}
+        self.orders_placed = 0
+        self.acked_types: list[int] = []
+        self.auth_requests_sent: set = set()   # 已发过 CALL_AUTH_REQUEST 的 (batch_id, ticket)
+        self.call_authorized_seen: set = set() # 已消费过 CALL_AUTHORIZED 的 (batch_id, ticket) —— 重复只认一次
+        self.result_rejected = False
+        self.running = True
+        self.paused = False           # GPT P1-3：可控屏障——暂停 poll 以确定性制造 CMD 覆盖
+        self.unknown_recovering = False
+        self._tri = 9_000_000        # 模拟 MqlTradeResult.request_id 起点
+        self.auto_request = True     # 收到 GRANT 后是否自动进入临界点发请求（测试可关，手工控制时序）
+
+    def _log(self, msg):
+        if self.verbose:
+            print(f"[SimEA] {msg}", flush=True)
+
+    def poll_once(self) -> bool:
+        """读一条命令并处理。返回是否处理了命令。"""
+        if self.paused:
+            return False
+        try:
+            cmd = self.cr.read()
+        except ShmError:
+            return False
+        if cmd is None:
+            return False
+        seq = cmd["command_seq"]
+        if seq <= self.last_seq:
+            self._log(f"stale seq={seq} <= {self.last_seq}, skip")
+            return False
+        self.last_seq = seq
+        self._handle(cmd)
+        return True
+
+    def _ack(self, ack_type, batch_id, items):
+        self.aw.write(ack_type=ack_type, batch_id=batch_id, items=items)
+        self.acked_types.append(ack_type)
+        self._log(f"ACK type={ack_type} batch={batch_id} items={len(items)}")
+
+    def preflight_batch(self, batch_id: str) -> bool:
+        """GPT P1-1：整批执行前预检——逐票确认本地有 intent/身份，GRANT 匹配，未冻结。
+        全部通过才允许发一次 CALL_AUTH_REQUEST。预检失败整批 fail-closed。"""
+        if self.frozen:
+            self._log("预检失败：FROZEN")
+            return False
+        if self.grant is None or self.grant[0] != batch_id:
+            self._log("预检失败：无匹配 GRANT")
+            return False
+        keys = [k for k in self.intents if k[0] == batch_id]
+        if not keys:
+            self._log("预检失败：无 intent")
+            return False
+        for key in keys:
+            ident = self.intent_identity.get(key)
+            if not ident or not ident.get("cid"):
+                self._log(f"预检失败：ticket={key[1]} 无持久化身份")
+                return False
+            # GPT P0-3：逐票 grant_seq/epoch/lease 各不相同，不得与批次 max（self.grant）比对。
+            # 这里只校验逐票身份已随 GRANT 落定（grant_seq>0 且 epoch 与 GRANT 围栏一致）。
+            if (int(ident.get("grant_seq", 0)) <= 0
+                    or int(ident.get("epoch", -1)) != self.grant[2]):
+                self._log(f"预检失败：ticket={key[1]} 身份未随 GRANT 落定")
+                return False
+        return True
+
+    def enter_critical_and_request(self, batch_id: str):
+        """模拟 EA 到达下单临界点：先整批预检（P1-1），再主动发 CALL_AUTH_REQUEST(11)。"""
+        if not self.preflight_batch(batch_id):
+            return False
+        bid, grant_seq, grant_epoch = self.grant
+        items = []
+        for (b, tk), cid in list(self.intents.items()):
+            if b != batch_id:
+                continue
+            key = (batch_id, tk)
+            if key in self.auth_requests_sent:
+                continue  # 同一 intent 不发第二次请求
+            self.auth_requests_sent.add(key)
+            ident = self.intent_identity.get(key, {})
+            items.append({
+                "position_ticket": tk,
+                "position_identifier": ident.get("identifier", tk),  # 真实 identifier，非 ticket
+                "client_intent_id": cid,
+                "grant_seq": ident.get("grant_seq", grant_seq),       # 逐票真实 grant_seq
+                "fence_epoch_checked": ident.get("epoch", grant_epoch),
+                "lease_version": ident.get("lease", self.grant_lease.get(key, 0)),
+                "submit_intent_state": 1,  # SUBMIT_INTENT_GRANTED，不等于可下单
+            })
+        if not items:
+            self._log("临界点无可请求的 ticket")
+            return False
+        self._ack(ACK_CALL_AUTH_REQUEST, batch_id, items)
+        self._log(f"临界点发出 CALL_AUTH_REQUEST items={len(items)}")
+        return True
+
+    def simulate_restart(self, batch_id: str):
+        """GPT P0-2/P1-3：模拟 EA 重启。从本地持久化 WAL 恢复原 intent 身份，
+        绝不重新生成 cid；若调用权已消耗(call_attempted=1)结果不明 → 进入 UNKNOWN，
+        禁止重新发请求/重新授权/重复下单。返回恢复状态字符串。"""
+        restored = [(k, v) for k, v in self.intent_identity.items() if k[0] == batch_id]
+        if not restored:
+            return "NO_INTENT"
+        # 若已进入"已请求授权"阶段，重启后不得再发请求（UNKNOWN 防重发）
+        had_requested = any(k in self.auth_requests_sent for k, _ in restored)
+        was_authorized = any(k in self.call_authorized_seen for k, _ in restored)
+        self.poll_once_pending = True
+        if had_requested and not was_authorized:
+            # 授权状态不明 → UNKNOWN：重新注入 auth_requests_sent 防重发，不重新下单
+            self.unknown_recovering = True
+            return "UNKNOWN_IN_FLIGHT_RECONCILING"
+        return "RESTORED_NO_RESEND"
+
+    def _handle(self, cmd):
+        ct = cmd["command_type"]
+        bid = cmd["batch_id"]
+        tickets = cmd["tickets"]
+        self._log(f"CMD type={ct} batch={bid} tickets={len(tickets)} seq={cmd['command_seq']}")
+
+        if ct == CMD_EMERGENCY_NOTICE:
+            self.frozen = True
+            self.grant = None
+            self.grant_lease.clear()
+            self._ack(ACK_FENCE_REJECT, bid, [])
+            self._log("FROZEN, old grant discarded (in-flight request/authorization no longer accepted)")
+            return
+
+        if self.frozen:
+            self._log("frozen, ignore command")
+            return
+
+        if ct == CMD_EXECUTE_BATCH:
+            items = []
+            for t in tickets:
+                tk = int(t["position_ticket"])
+                cid = str(uuid.uuid4())
+                ident = int(t["position_identifier"])  # 真实 identifier，不用 tk 冒充
+                self.intents[(bid, tk)] = cid
+                self.intent_identity[(bid, tk)] = {
+                    "identifier": ident, "cid": cid, "lease": int(cmd["lease_version"]),
+                    "grant_seq": 0, "epoch": 0,
+                }
+                items.append({
+                    "position_ticket": tk,
+                    "position_identifier": ident,
+                    "lease_version": cmd["lease_version"],
+                    "client_intent_id": cid,
+                })
+            self._ack(ACK_PERSISTED, bid, items)
+            return
+
+        if ct == CMD_GRANT:
+            self.grant = (bid, cmd["grant_seq"], cmd["emergency_epoch"])
+            for t in tickets:
+                tk = int(t["position_ticket"])
+                # GPT P0-3：逐票真实 grant_seq/lease/epoch/cid（不再批次 max）
+                gseq = int(t.get("f3_grant_seq", cmd["grant_seq"]))
+                ep = int(t.get("f3_emergency_epoch", cmd["emergency_epoch"]))
+                lv = int(t.get("f3_lease_version", cmd.get("lease_version", 0)))
+                cid_from_cmd = t.get("f3_client_intent_id", "")
+                self.grant_lease[(bid, tk)] = lv
+                rec = self.intent_identity.setdefault((bid, tk), {
+                    "identifier": int(t["position_identifier"]),
+                    "cid": self.intents.get((bid, tk), cid_from_cmd),
+                    "lease": lv, "grant_seq": gseq, "epoch": ep,
+                })
+                rec.update({"grant_seq": gseq, "epoch": ep, "lease": lv})
+                if cid_from_cmd:
+                    rec["cid"] = cid_from_cmd
+            items = [{
+                "position_ticket": int(t["position_ticket"]),
+                "grant_seq": cmd["grant_seq"],
+                "fence_epoch_checked": cmd["emergency_epoch"],
+            } for t in tickets]
+            self._ack(ACK_GRANTED, bid, items)
+            self._log(f"grant stored seq={cmd['grant_seq']} epoch={cmd['emergency_epoch']} (仍未下单)")
+            # 模拟 EA 到达临界点：默认收到 GRANT 后进入临界点并发请求（可关闭以手工控制时序）
+            if self.auto_request:
+                self.enter_critical_and_request(bid)
+            return
+
+        if ct == CMD_CALL_AUTHORIZED:
+            # 关键门禁（GPT 方案 C）：必须有持久化 grant、且逐条核验授权绑定字段与本地一致才下单
+            if self.grant is None or self.grant[0] != bid:
+                self._log("CALL_AUTHORIZED 但无 grant，拒绝下单（fail-closed）")
+                return
+            bid_g, grant_seq_g, grant_epoch_g = self.grant
+            # 绑定字段从 CMD header 读（与 GRANT 同口径），逐条核验与本地一致
+            hdr_grant_seq = int(cmd.get("grant_seq", -1))
+            hdr_epoch = int(cmd.get("emergency_epoch", -1))
+            hdr_lease = int(cmd.get("lease_version", -1))
+            items = []
+            # GPT P0-3：先整批逐票预核对，任何一张身份字段不匹配 → 整批拒绝（fail-closed）
+            ident = self.intent_identity
+            all_match = True
+            for t in tickets:
+                tk = int(t["position_ticket"])
+                key = (bid, tk)
+                rec = ident.get(key)
+                cid_local = self.intents.get(key, "")
+                if rec is None or not cid_local:
+                    all_match = False; break
+                if (key not in self.auth_requests_sent
+                        or int(t.get("position_identifier", -1)) != rec["identifier"]
+                        or int(t.get("f3_grant_seq", -1)) != rec["grant_seq"]
+                        or int(t.get("f3_emergency_epoch", -1)) != rec["epoch"]
+                        or int(t.get("f3_lease_version", -1)) != rec["lease"]
+                        or str(t.get("f3_client_intent_id", "")) != rec["cid"]
+                        or hdr_grant_seq != grant_seq_g
+                        or hdr_epoch != grant_epoch_g):
+                    all_match = False; break
+            if not all_match:
+                self._log("CALL_AUTHORIZED 整批身份核对失败，全部拒绝下单（fail-closed）")
+                return
+            for t in tickets:
+                tk = int(t["position_ticket"])
+                key = (bid, tk)
+                cid_local = self.intents.get(key, "")
+                if key in self.call_authorized_seen:
+                    self._log(f"CALL_AUTHORIZED ticket={tk} 重复授权，忽略（一次调用权）")
+                    continue  # 同一 intent 重复收到授权 → 只允许一次调用
+                self.call_authorized_seen.add(key)
+                self._tri += 1
+                self.orders_placed += 1
+                items.append({
+                    "position_ticket": tk,
+                    "client_intent_id": cid_local,
+                    "terminal_request_id": self._tri,   # 模拟 MqlTradeResult.request_id
+                    "submit_result": self._tri,          # 模拟 order_ticket
+                    "submit_retcode": 0,
+                    "deal_count": 1,
+                    "call_attempted": 1,
+                    "submit_intent_state": 3,
+                })
+            if items:
+                self._ack(ACK_RESULT, bid, items)
+                self._log(f"orders_placed +{len(items)} total={self.orders_placed}")
+            return
+
+        if ct == CMD_CALL_AUTH_REJECTED:
+            self._log("CALL_AUTH_REJECTED，不下单（fail-closed）")
+            self.result_rejected = True
+            return
+
+        if ct == CMD_REVOKE:
+            self.grant = None
+            self._ack(ACK_RECEIVED, bid, [])
+            return
+
+        self._ack(ACK_RECEIVED, bid, [])
+
+
+def run_windows(duration_s: float, verbose: bool):
+    """打开 worker 已创建的 Windows 全局映射，轮询命令直到超时。"""
+    t0 = time.monotonic()
+    backend = None
+    while time.monotonic() - t0 < 10:
+        try:
+            backend = WindowsBackend()
+            ch = BatchChannel.__new__(BatchChannel)
+            ch.backend = backend
+            cmd_size = BatchChannel_names_cmd_size()
+            ack_size = BatchChannel_names_ack_size()
+            ch.cmd_region = backend.open_mapping(__import__("xc_batch_shm").MAP_CMD_NAME, cmd_size, False)
+            ch.ack_region = backend.open_mapping(__import__("xc_batch_shm").MAP_ACK_NAME, ack_size, False)
+            ch.event = backend.open_event(__import__("xc_batch_shm").EVENT_BATCH_NAME, False)
+            if ch.cmd_region and ch.ack_region and ch.event:
+                break
+            backend.close()
+            backend = None
+        except Exception:
+            backend = None
+        time.sleep(0.05)
+    if backend is None:
+        print("[SimEA] 无法打开共享内存映射（worker 未创建？）", flush=True)
+        return 2
+
+    ea = SimEA(ch, verbose=verbose)
+    print("[SimEA] READY, attached to shared memory", flush=True)
+    while time.monotonic() - t0 < duration_s:
+        ea.poll_once()
+        time.sleep(CMD_WAIT_MS / 1000.0)
+    backend.close()
+    print(f"[SimEA] DONE orders_placed={ea.orders_placed}", flush=True)
+    return 0
+
+
+def BatchChannel_names_cmd_size():
+    import ctypes
+    from xc_batch_shm import XCBatchHeader, XCBatchTicket, MAX_BATCH_TICKETS
+    return ctypes.sizeof(XCBatchHeader) + ctypes.sizeof(XCBatchTicket) * MAX_BATCH_TICKETS
+
+
+def BatchChannel_names_ack_size():
+    import ctypes
+    from xc_batch_shm import XCAckHeader, XCAckItem, MAX_BATCH_TICKETS
+    return ctypes.sizeof(XCAckHeader) + ctypes.sizeof(XCAckItem) * MAX_BATCH_TICKETS
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--duration", type=float, default=60)
+    ap.add_argument("--verbose", action="store_true")
+    args = ap.parse_args()
+    return run_windows(args.duration, args.verbose)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

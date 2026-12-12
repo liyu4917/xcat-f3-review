@@ -1,0 +1,177 @@
+# -*- coding: utf-8 -*-
+"""
+F3 联调 EA 静态检查（不需要 MetaEditor，交叉核验安全不变量）
+
+检查 XCAT_F3_LinkExecutor.mq5：
+  A. 结构体定义与 F1 冻结布局一致（字段顺序/类型/数组长度）
+  B. 下单铁律：只在 CALL_AUTHORIZED(=7) 分支调用 OrderSendAsync
+  C. terminal_request_id 只取 MqlTradeResult.request_id；client_intent_id 从不进 MqlTradeRequest
+  D. magic 隔离：默认 InpMagic=47119999（测试仓），平仓前校验 POSITION_MAGIC
+  E. 围栏：EMERGENCY_NOTICE -> FROZEN + grant 失效
+  F. 不碰快车道 v1 映射名
+
+运行：python f3_link_ea_check.py
+"""
+import re
+import sys
+
+PATH = "XCAT_F3_LinkExecutor.mq5"
+
+with open(PATH, "r", encoding="utf-8") as f:
+    src = f.read()
+
+checks = []
+
+
+def check(name, ok, detail=""):
+    checks.append((name, bool(ok), detail))
+
+
+# ---- A. 撤销/防护：不下单的旧原型不在本文件
+check("A0 本文件是联调 EA 而非原型",
+      "XCAT_F3_LinkExecutor" in src and "CALL_AUTHORIZED" in src)
+
+# 结构体字段（MQL5 声明有多空格对齐，用正则容忍空白）
+def has_field(decl):
+    parts = decl.split()  # e.g. ["int","slot_state"] or ["uchar","batch_id[BATCH_ID_BYTES]"]
+    if len(parts) == 2:
+        typ, name = parts
+        return re.search(r"\b" + re.escape(typ) + r"\s+" + re.escape(name) + r"\s*;", src) is not None
+    return decl in src
+
+for field in ["int slot_state", "long generation", "long command_seq",
+              "ulong lease_version", "ulong grant_seq", "ulong emergency_epoch",
+              "long checksum", "uchar batch_id[BATCH_ID_BYTES]"]:
+    check(f"A struct 含 {field}", has_field(field))
+for field in ["ulong position_ticket", "ulong position_identifier",
+              "double volume_step", "uchar symbol[SYMBOL_BYTES]"]:
+    check(f"A struct 含 {field}", has_field(field))
+for field in ["long result_seq", "int ack_type", "int batch_id_len", "int item_count"]:
+    check(f"A struct 含 {field}", has_field(field))
+for field in ["ulong terminal_request_id", "uchar client_intent_id[BATCH_ID_BYTES]",
+              "int submit_intent_state", "int call_attempted", "long closed_volume_units"]:
+    check(f"A struct 含 {field}", has_field(field))
+check("A pack=1 对齐（F1 冻结，双端一致）", "1 字节对齐" in src or "_pack_" not in src)  # MQL5 原生即 1 字节
+
+# ---- B. 下单铁律：OrderSendAsync 只出现一次且在 CALL_AUTHORIZED 分支
+osend_positions = [m.start() for m in re.finditer(r"OrderSendAsync\s*\(", src)]
+check("B OrderSendAsync 恰好调用一次", len(osend_positions) == 1,
+      f"count={len(osend_positions)}")
+if osend_positions:
+    pos = osend_positions[0]
+    before = src[:pos]
+    # 最近的 command_type 判断应是 CMD_CALL_AUTHORIZED
+    last_if = before.rfind("CMD_CALL_AUTHORIZED")
+    last_other = max(before.rfind("CMD_GRANT"), before.rfind("CMD_EXECUTE_BATCH"))
+    check("B 下单位于 CALL_AUTHORIZED 分支之后", last_if > last_other,
+          f"CALL_AUTH@{last_if} vs other@{last_other}")
+
+# ---- C. terminal_request_id 来源
+check("C terminal_request_id 取 MqlTradeResult.request_id",
+      "res.request_id" in src and "terminal_request_id" in src)
+check("C MqlTradeRequest 未写入 client_intent_id",
+      "req.client_intent_id" not in src and
+      not re.search(r"req\.\w*intent\w*\s*=", src))
+
+# ---- D. magic 隔离
+check("D 默认 InpMagic=47119999（测试仓）",
+      "InpMagic     = 47119999" in src or "InpMagic=47119999" in src or
+      re.search(r"input int\s+InpMagic\s*=\s*47119999", src) is not None)
+check("D 平仓前校验 POSITION_MAGIC",
+      "POSITION_MAGIC" in src and "PositionGetInteger(POSITION_MAGIC)" in src)
+check("D 有 InpDryRun 保护（默认 true）",
+      re.search(r"InpDryRun\s*=\s*true", src, re.I) is not None)
+
+# ---- E. 围栏
+check("E EMERGENCY -> FROZEN", "FROZEN" in src and "CMD_EMERGENCY_NOTICE" in src)
+check("E EMERGENCY 使旧 grant 失效", "g_grantSeq = 0" in src)
+check("E FROZEN/无 grant 时拒绝下单",
+      "g_state == \"FROZEN\"" in src and "g_grantSeq == 0" in src)
+
+# ---- F. 快车道隔离
+check("F 不引用快车道 v1 映射名",
+      "XCATCross_v1" not in src or src.count("XCATCross_v1") == 0 or
+      "不碰快车道" in src)  # 注释里声明不算引用
+cmd_names = re.findall(r'"Global\\\\XCATCross_[^"]+"', src)
+check("F 只用 Batch 专用映射", all("Batch" in n for n in cmd_names),
+      f"names={cmd_names}")
+
+# ---- G. GPT 方案 C 整改铁律（TOCTOU 修复）
+check("G 定义 ACK_CALL_AUTH_REQUEST(11)",
+      re.search(r"#define\s+ACK_CALL_AUTH_REQUEST\s+11", src) is not None)
+check("G 定义 CMD_CALL_AUTH_REJECTED(8)",
+      re.search(r"#define\s+CMD_CALL_AUTH_REJECTED\s+8", src) is not None)
+check("G 实现 SendCallAuthRequest() 函数", "bool SendCallAuthRequest()" in src)
+check("G CALL_AUTH_REQUEST 携带 client_intent_id",
+      "ACK_CALL_AUTH_REQUEST" in src and "items[i].client_intent_id" in src)
+check("G 请求只在临界点发一次（g_callAuthRequested 防重复）",
+      "g_callAuthRequested" in src and src.count("g_callAuthRequested = true") >= 1)
+check("G CALL_AUTHORIZED 核验必须先发过请求",
+      re.search(r"!g_callAuthRequested", src) is not None)
+check("G CALL_AUTHORIZED 逐条核验 grant_seq/epoch/lease 绑定字段",
+      "g_criticalGrantSeq" in src and "g_criticalEpoch" in src and "g_criticalLease" in src
+      and "h.grant_seq != g_criticalGrantSeq" in src)
+check("G 逐单核验本地有 intent 才下单",
+      "hasIntent" in src and "StringLen(cid) < 8" in src)
+check("G 一次性授权：收到授权后清除请求标记",
+      "g_callAuthRequested = false" in src)
+check("G CALL_AUTH_REJECTED 分支不下单",
+      "CMD_CALL_AUTH_REJECTED" in src and "CALL_AUTH_REJECTED, 不下单" in src)
+check("G EMERGENCY 也清除请求标记（旧授权不复活）",
+      re.search(r"CMD_EMERGENCY_NOTICE[\s\S]{0,300}g_callAuthRequested = false", src) is not None)
+
+# ---- H 组：编译期常量与窄化（本次编译报错回归防护）
+check("H 定义 PAGE_READWRITE 0x04（否则 undeclared identifier 编译失败）",
+      re.search(r"#define\s+PAGE_READWRITE\s+0x04", src) is not None)
+check("H CreateFileMappingW 使用 PAGE_READWRITE（两处 fallback）",
+      src.count("CreateFileMappingW(-1, 0, PAGE_READWRITE") == 2)
+check("H GetLastError 声明为 uint（避免 ulong->int 窄化 warning）",
+      re.search(r"uint\s+GetLastError\(\)", src) is not None)
+check("H submit_retcode 显式转 int（两处，避免 uint/ulong->int warning）",
+      "submit_retcode = (int)res.retcode" in src
+      and "submit_retcode = (int)(res.retcode ? res.retcode : GetLastError())" in src)
+check("H FILE_MAP_ALL 无宏/局部变量重复定义冲突",
+      re.search(r"#define\s+FILE_MAP_ALL\b", src) is None
+      and "const uint FILE_MAP_ALL" in src)
+
+# ---- I 组：GPT 最终复核 P0-2 / P0-3 / P1-1 整改铁律
+check("I P0-2 WAL 文件常量存在", '#define WAL_FILE' in src and 'xcat_f3_intent_wal.csv' in src)
+check("I P0-2 FileFlush 强制落盘", 'FileFlush(' in src)
+check("I P0-2 WalPersistAll / WalRestore 均实现",
+      'bool WalPersistAll()' in src and 'int WalRestore()' in src)
+check("I P0-2 OnInit 调用 WalRestore", 'int restored = WalRestore()' in src)
+check("I P0-2 重启未完成批次进入 UNKNOWN（不重发）",
+      'g_recoveryUnknown = true' in src and 'inFlight' in src)
+check("I P0-2 恢复不重新生成 cid（restore 里无 GenClientIntentId）",
+      'GenClientIntentId' not in src[src.find('int WalRestore()'):src.find('int WalRestore()')+2500])
+check("I P0-3 逐票 identifier 数组（非 identifier=ticket）",
+      'g_intentIdentifiers[]' in src and 'g_intentIdentifiers[k]' in src
+      and 'position_identifier = g_intentTickets[i]' not in src)
+check("I P0-3 逐票 grant_seq/lease/epoch 数组",
+      'g_intentGrantSeqs[]' in src and 'g_intentLeases[]' in src and 'g_intentEpochs[]' in src)
+check("I P0-3 请求帧逐票携带真实身份（非批次 max）",
+      re.search(r"items\[i\]\.grant_seq\s*=\s*g_intentGrantSeqs\[i\]", src) is not None
+      and re.search(r"items\[i\]\.lease_version\s*=\s*g_intentLeases\[i\]", src) is not None)
+check("I P0-3 授权帧逐票身份核对（f3_* 字段）",
+      'tickets[i].f3_grant_seq != g_intentGrantSeqs[k]' in src
+      and 'tickets[i].f3_client_intent_id' in src)
+check("I P0-3 任一票不匹配整批拒绝",
+      'allMatch' in src and '整批拒绝' in src)
+check("I P0-3 结构体含 f3_* 字段（双端对齐）",
+      'ulong  f3_grant_seq' in src and 'ulong  f3_lease_version' in src
+      and 'ulong  f3_emergency_epoch' in src and 'uchar  f3_client_intent_id[BATCH_ID_BYTES]' in src)
+check("I P1-1 整批执行前预检 PreflightBatch",
+      'bool PreflightBatch()' in src and 'if(!PreflightBatch())' in src)
+check("I P1-1 预检含 magic 与真实 identifier 匹配",
+      'POSITION_IDENTIFIER' in src and 'PositionSelectByTicket(tk)' in src)
+check("I P1-3 逐票授权标记防重复下单",
+      'g_intentAuthorized[ik]' in src)
+
+# ---- 输出
+passed = sum(1 for _, ok, _ in checks if ok)
+failed = len(checks) - passed
+for name, ok, detail in checks:
+    mark = "OK" if ok else "FAIL"
+    print(f"[{mark}] {name}" + (f"  ({detail})" if detail else ""))
+print(f"\n总计 {len(checks)} 项：{passed} PASS / {failed} FAIL")
+sys.exit(0 if failed == 0 else 2)

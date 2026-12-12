@@ -5,21 +5,27 @@ F3 联调 · worker 侧编排（DB 权威 + F2 共享内存通道）
 把 F1（三阶段 DB 权威）、F2（共享内存 CMD/ACK 通道）、F3（EA 侧执行）在
 "真实跨进程共享内存" 上接成一条链。边界与动机见 F3_联调测试报告.md。
 
-关键设计决策（真机可行性与安全语义）：
-  F0 §7.1 画的是 EA 主动向 worker 发 SUBMIT_INTENT_REQ / MARK_CALL_ATTEMPTED_REQ，
-  经 app.ipc 管道。但 MQL5 EA 讲不了 Python 的 multiprocessing AF_PIPE+authkey
-  协议；真机上 EA 与 worker 之间唯一可行的通道就是 F2 共享内存（单写者约束）。
-  故本联调采用 **worker 主导** 的等价实现：
-    - EA 在 ACK_PERSISTED 里上报每 ticket 的 client_intent_id（EA 生成，P0-A1）；
-    - worker 用该 id 在 DB 上跑 submit_intent + mark_call_attempted 两步条件事务
-      （DB 仍是唯一权威；fence/六元/grant_state/call_attempted 校验一行不少）；
-    - 两步都成功 → worker 下发 CALL_AUTHORIZED 命令（共享内存），EA 才 OrderSendAsync；
-    - 任一步失败 → 不下发授权、EA 冻结、绝不下单（fail-closed）。
-  安全不变量（EA 生成 intent / 两步条件事务 / fence 竞争 / 一次性授权 / 未授权不下单）
-  全部保留；仅 REQ 方向由共享内存单写者约束决定。此等价映射列入报告待 GPT 复核。
+=== 当前协议：方案 C（GPT 两轮独立复核后的定稿，勿再按旧设计理解）===
+  调用权的触发时机由 **EA** 决定，不是 worker 提前消耗：
+    - EA 在下单临界点、完成整批执行前预检后，写一行 ack_type=11 CALL_AUTH_REQUEST；
+    - worker 收到请求后，才在 **一个 BEGIN IMMEDIATE 事务** 内对整批 ticket 做
+      _verify_grant / fence NORMAL+epoch / 六元 / intent / call_attempted=0 校验，
+      全部通过后批量条件更新 0→1（rowcount 总数==批次数），任一失败整批回滚；
+      与 EMERGENCY 争用同一把 DB 锁，先提交者赢；
+    - 批次事务提交成功 → 下发 CMD 7 CALL_AUTHORIZED（逐 ticket 携带真实绑定字段）；
+      失败 → 明确下发 CMD 8 CALL_AUTH_REJECTED，EA 冻结且绝不重试；
+    - EA 逐张核对授权字段与本地持久化 WAL 完全一致后，才 OrderSendAsync（最多一次）。
+  MQL5 EA 讲不了 Python 的 AF_PIPE+authkey；EA→worker 的请求复用 ACK 区
+  （EA 本就是 ACK 区单写者），worker→EA 的命令走 CMD 区，均不违反单写者约束。
+  授权提交后 worker 崩溃 / CMD 未送达 → 按 UNKNOWN/IN_FLIGHT_RECONCILING 处理：
+  恢复只核对、不重发、不重新授权（recover_no_resend）。
+
+历史说明：首轮曾是 "worker 主导两步授权"（worker 提前消耗调用权），已被 GPT 否定
+（非严格等价 + TOCTOU + 扩大在途窗口），现全部移除，勿再回退到该设计。
 
 本模块：
-  - BatchLinkController：一个批次的状态机，驱动 prepare→CMD→ACK→两步→授权→RESULT→对账
+  - BatchLinkController：一个批次的状态机，驱动 prepare→CMD→ACK→GRANT→临界点请求
+    →批次原子裁决→授权/拒绝→RESULT→对账
   - 只操作 F2 专用三块对象（Global\\XCATCross_Batch*_v1），不碰快车道 v1
   - 真实下单 executor 由注入（模拟回环 / 真机 MQL5 EA 经 ACK 回报），本模块不直接调 MT5
 """
@@ -153,8 +159,9 @@ class BatchLinkController:
     # ---------------------------------------------------------------- 工具
     @staticmethod
     def _full_ticket(t: dict) -> dict:
-        """把任意 ticket 标识补齐为 CommandWriter 所需的完整字段（GRANT/AUTHORIZED 只关心 id）。"""
-        return {
+        """把任意 ticket 标识补齐为 CommandWriter 所需的完整字段。
+        GPT P0-3：保留 f3_* 逐票绑定字段（GRANT/CALL_AUTHORIZED 逐票携带真实身份）。"""
+        out = {
             "position_ticket": int(t.get("position_ticket", t.get("ticket", 0))),
             "position_identifier": int(t.get("position_identifier", t.get("identifier", 0))),
             "mapping_id": int(t.get("mapping_id", 0)),
@@ -164,6 +171,10 @@ class BatchLinkController:
             "volume_step": float(t.get("volume_step", t.get("step", 0.01))),
             "symbol": t.get("symbol", "ETHUSD"),
         }
+        for k in ("f3_grant_seq", "f3_lease_version", "f3_emergency_epoch", "f3_client_intent_id"):
+            if k in t:
+                out[k] = t[k]
+        return out
 
     # ---------------------------------------------------------------- 阶段 0：DB 仲裁
     def prepare(self) -> None:
@@ -217,20 +228,29 @@ class BatchLinkController:
             tk = int(t["ticket"])
             epochs[tk] = self.handoff.issue_grant(tk, seqs[tk])
         lv = self.handoff.lease_version_of(self.targets[0]["ticket"])
-        tickets = [self._full_ticket({
-            "position_ticket": t["ticket"],
-            "position_identifier": t["identifier"],
-            "side": 0 if t["side"] == "BUY" else 1,
-            "volume": t["volume"], "symbol": t["symbol"],
-        }) for t in self.targets]
+        # GPT P0-3：回填每张 ticket 的真实 grant_seq/epoch（逐票不同，不再只用批次 max）
+        for ti in self.result.intents:
+            ti.grant_seq = seqs[ti.ticket]
+            ti.grant_epoch = epochs[ti.ticket]
+        # GRANT 帧逐 ticket 携带真实绑定字段（f3_*），供 EA 逐张持久化到本地 WAL
+        tickets = []
+        for t in self.targets:
+            tk = int(t["ticket"])
+            ti = next((x for x in self.result.intents if x.ticket == tk), None)
+            tickets.append(self._full_ticket({
+                "position_ticket": tk,
+                "position_identifier": t["identifier"],
+                "side": 0 if t["side"] == "BUY" else 1,
+                "volume": t["volume"], "symbol": t["symbol"],
+                "f3_grant_seq": seqs[tk],
+                "f3_lease_version": ti.lease_version if ti else lv,
+                "f3_emergency_epoch": epochs[tk],
+                "f3_client_intent_id": ti.client_intent_id if ti else "",
+            }))
         self._cw.write(command_type=CMD_GRANT, batch_id=self.batch_id,
                        tickets=tickets, lease_version=lv,
                        grant_seq=max(seqs.values()),
                        emergency_epoch=max(epochs.values()), now_ms=self.clock())
-        # 回填每个 ticket 的 grant_seq/epoch（都来自 DB 权威，ACK 只做 fence 回执核对）
-        for ti in self.result.intents:
-            ti.grant_seq = seqs[ti.ticket]
-            ti.grant_epoch = epochs[ti.ticket]
         # 接受 ACK_GRANTED 或提前到达的 ACK_CALL_AUTH_REQUEST（单 slot 覆盖防御）：
         # 后者携带 grant_seq/epoch/lease，是 EA 已消费 GRANT 并到达临界点的更强证明。
         ack = self._wait_ack((ACK_GRANTED, ACK_CALL_AUTH_REQUEST), timeout_s)
@@ -276,32 +296,35 @@ class BatchLinkController:
         by_ticket = {int(it["position_ticket"]): it for it in req["items"]}
         if len(by_ticket) != len(self.result.intents):
             raise AckMismatch(f"CALL_AUTH_REQUEST item 数不符: {len(by_ticket)} != {len(self.result.intents)}")
-        # GRANT header 的 grant_seq/emergency_epoch 是终端级单值（=max），EA 持久化的是该单值；
-        # 请求/授权核验统一用这两个批次级值（不是 per-ticket 的 commit_seq）。
-        batch_grant_seq = max(ti.grant_seq for ti in self.result.intents)
-        batch_epoch = max(ti.grant_epoch for ti in self.result.intents)
-        # 逐条核验请求携带的绑定字段与 EA 在 ACK_PERSISTED 上报的 intent、DB GRANT 完全一致
-        for ti in self.result.intents:
-            it = by_ticket.get(ti.ticket)
-            if it is None:
-                raise AckMismatch(f"CALL_AUTH_REQUEST 缺 ticket={ti.ticket}")
-            if str(it.get("client_intent_id", "")) != ti.client_intent_id:
-                raise AckMismatch(f"ticket={ti.ticket} client_intent_id 与上报不一致（拒绝裁决）")
-            if int(it.get("grant_seq", -1)) != batch_grant_seq:
-                raise AckMismatch(f"ticket={ti.ticket} grant_seq 不一致")
-            if int(it.get("fence_epoch_checked", -1)) != batch_epoch:
-                raise AckMismatch(f"ticket={ti.ticket} emergency_epoch 不一致")
-            if int(it.get("lease_version", -1)) != ti.lease_version:
-                raise AckMismatch(f"ticket={ti.ticket} lease_version 不一致")
-        # 关键：此刻才消耗调用权（此前 worker 不提前消耗）
-        for ti in self.result.intents:
-            self.handoff.emergency_check_before_submit(ti.ticket, ti.client_intent_id, ti.grant_epoch)
-            self.handoff.mark_call_attempted(ti.ticket, ti.client_intent_id,
-                                             ti.grant_seq, ti.grant_epoch)
-        for ti in self.result.intents:
-            if not self.repo.assert_call_authorized(self.batch_id, self.tid,
-                                                    ti.ticket, ti.client_intent_id):
-                raise LinkError(f"ticket={ti.ticket} 未获调用授权，禁止下发下单命令")
+        # GPT P0-3：逐 ticket 核验真实身份字段。grant_seq/epoch/lease 逐票不同，不得再用批次 max。
+        # 任何一张字段不匹配 → 整批 fail-closed，明确下发 CALL_AUTH_REJECTED（P1-2）。
+        try:
+            for ti in self.result.intents:
+                it = by_ticket.get(ti.ticket)
+                if it is None:
+                    raise AckMismatch(f"CALL_AUTH_REQUEST 缺 ticket={ti.ticket}")
+                if str(it.get("client_intent_id", "")) != ti.client_intent_id:
+                    raise AckMismatch(f"ticket={ti.ticket} client_intent_id 与上报不一致（拒绝裁决）")
+                if int(it.get("position_identifier", -1)) != ti.identifier:
+                    raise AckMismatch(f"ticket={ti.ticket} position_identifier 不一致（禁 identifier=ticket）")
+                if int(it.get("grant_seq", -1)) != ti.grant_seq:
+                    raise AckMismatch(f"ticket={ti.ticket} grant_seq 不一致（逐票绑定）")
+                if int(it.get("fence_epoch_checked", -1)) != ti.grant_epoch:
+                    raise AckMismatch(f"ticket={ti.ticket} emergency_epoch 不一致（逐票绑定）")
+                if int(it.get("lease_version", -1)) != ti.lease_version:
+                    raise AckMismatch(f"ticket={ti.ticket} lease_version 不一致（逐票绑定）")
+            # GPT P0-1：批次级原子授权——一个 BEGIN IMMEDIATE 内整批校验+整批 0→1，
+            # 任一失败整批回滚（不会留部分已授权状态）；与 EMERGENCY 争用同一把 DB 锁。
+            self.handoff.mark_call_attempted_batch(self.result.intents)
+            for ti in self.result.intents:
+                if not self.repo.assert_call_authorized(self.batch_id, self.tid,
+                                                        ti.ticket, ti.client_intent_id):
+                    raise LinkError(f"ticket={ti.ticket} 未获调用授权，禁止下发下单命令")
+        except (CallAttemptRejected, FenceRejected, StaleLeaseRejected, AckMismatch, LinkError) as ex:
+            # P1-2：校验/裁决失败明确下发 CALL_AUTH_REJECTED(8)，EA 冻结且不重试；
+            # 批次事务已回滚 → 所有 ticket 均未消耗调用权，可安全重新进入授权流程。
+            self._raise_call_auth_rejected()
+            raise
         self.result.two_step_ok = True
 
     def _raise_call_auth_rejected(self) -> None:
@@ -315,13 +338,16 @@ class BatchLinkController:
         """裁决成功后下发 CALL_AUTHORIZED（携带完整绑定字段），EA 逐条核验后才 OrderSendAsync。"""
         if not self.result.two_step_ok:
             raise LinkError("调用权未裁决成功，禁止下发 CALL_AUTHORIZED")
-        # XCBatchTicket 结构无 client_intent_id/grant_seq/epoch 字段：绑定字段只放 header，
-        # EA 按 ticket 从本地持久化 intent 取 cid（真机 MQL5 EA 同口径）。
+        # GPT P0-3：CALL_AUTHORIZED 逐 ticket 携带真实绑定字段（f3_* 新增字段），
+        # EA 逐张与本地持久化 WAL 核对；不再只靠 header 的批次 max。
         tickets = [
-            self._full_ticket({"position_ticket": ti.ticket, "position_identifier": ti.identifier})
-            for ti in self.result.intents
+            self._full_ticket({
+                "position_ticket": ti.ticket, "position_identifier": ti.identifier,
+                "f3_grant_seq": ti.grant_seq, "f3_lease_version": ti.lease_version,
+                "f3_emergency_epoch": ti.grant_epoch, "f3_client_intent_id": ti.client_intent_id,
+            }) for ti in self.result.intents
         ]
-        # 绑定字段放 header（与 GRANT 同口径）：lease_version/grant_seq/emergency_epoch
+        # header 仍带批次值（兼容既有 EA/测试），但逐票真值以 f3_* 为准
         self._cw.write(command_type=CMD_CALL_AUTHORIZED, batch_id=self.batch_id,
                        tickets=tickets, lease_version=self.result.intents[0].lease_version,
                        grant_seq=max(ti.grant_seq for ti in self.result.intents),

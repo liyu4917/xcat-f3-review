@@ -279,7 +279,11 @@ class CommandWriter:
         self.event = event
         self._lock = threading.RLock()
         self._generation = 0
-        self._command_seq = 0
+        # 跨进程重启：command_seq 用时间戳毫秒作起点，严格递增且单调。
+        # 不能用共享内存槽里的旧值接续——EA 内存 g_lastAppliedSeq 可能高于槽内值
+        # （EA 处理过的序号不一定等于最后一条命令槽），续接会撞 stale 拒绝。
+        # 时间戳远大于任何残留小序号，且每次重启都不同；与 F5 perf 的防残留做法一致。
+        self._command_seq = int(time.time() * 1000) - 1_700_000_000_000
 
     @property
     def cmd_size(self) -> int:
@@ -332,6 +336,11 @@ class CommandWriter:
                     t.snapshot_version = int(d.get("snapshot_version", 0))
                     t.volume_step = float(d["volume_step"])
                     _set_uchar_array(t.symbol, d["symbol"])
+                    # F3 增补：逐票绑定字段（GPT P0-3），缺省 0/空
+                    t.f3_grant_seq = _to_u64(int(d.get("f3_grant_seq", d.get("grant_seq", 0)))) & MASK64
+                    t.f3_lease_version = _to_u64(int(d.get("f3_lease_version", d.get("lease_version", 0)))) & MASK64
+                    t.f3_emergency_epoch = _to_u64(int(d.get("f3_emergency_epoch", d.get("emergency_epoch", 0)))) & MASK64
+                    _set_uchar_array(t.f3_client_intent_id, d.get("f3_client_intent_id", d.get("client_intent_id", "")))
                 else:
                     ctypes.memset(ctypes.addressof(t), 0, ctypes.sizeof(XCBatchTicket))
             used = ctypes.sizeof(XCBatchHeader) + len(tickets) * ctypes.sizeof(XCBatchTicket)
@@ -392,6 +401,10 @@ class CommandReader:
                 "snapshot_version": t.snapshot_version,
                 "volume_step": t.volume_step,
                 "symbol": _get_uchar_array(t.symbol),
+                "f3_grant_seq": _to_u64(t.f3_grant_seq),
+                "f3_lease_version": _to_u64(t.f3_lease_version),
+                "f3_emergency_epoch": _to_u64(t.f3_emergency_epoch),
+                "f3_client_intent_id": _get_uchar_array(t.f3_client_intent_id),
             })
         return {
             "generation": g1,

@@ -212,6 +212,21 @@ class BatchHandoff:
             self.batch_id, self.terminal_id, ticket, client_intent_id,
             grant_seq, grant_epoch, info["identifier"], info["lease_version"])
 
+    def mark_call_attempted_batch(self, intents, hook=None) -> int:
+        """GPT P0-1：批次级原子授权。intents: [TicketIntent-like]，逐张带
+        ticket/client_intent_id/grant_seq/grant_epoch/identifier/lease_version。
+        hook(cur, index) 仅测试注入中途 EMERGENCY。一个事务整批提交或整批回滚。"""
+        items = [{
+            "ticket": int(ti.ticket),
+            "client_intent_id": ti.client_intent_id,
+            "grant_seq": int(ti.grant_seq),
+            "emergency_epoch": int(ti.grant_epoch),
+            "identifier": int(ti.identifier),
+            "lease_version": int(ti.lease_version),
+        } for ti in intents]
+        return self.repo.mark_intents_call_attempted_batch(
+            self.batch_id, self.terminal_id, items, hook=hook)
+
     # ---- 步骤 6：EA 下单（由注入 executor 模拟；最多一次）
 
     def submit_to_mt(self, ticket, client_intent_id, executor, terminal_request_id,

@@ -65,6 +65,19 @@ def teardown(stop, th, db):
     db.close()
 
 
+def auth_ticket(ctrl, tk, **overrides):
+    """GPT P0-3：按逐票真实身份构造 CALL_AUTHORIZED 的 ticket（含 f3_* 绑定字段）。
+    overrides 可故意注入错字段（如伪造 grant_seq）做负向测试。"""
+    ti = next(x for x in ctrl.result.intents if x.ticket == tk)
+    d = {
+        "position_ticket": ti.ticket, "position_identifier": ti.identifier,
+        "f3_grant_seq": ti.grant_seq, "f3_lease_version": ti.lease_version,
+        "f3_emergency_epoch": ti.grant_epoch, "f3_client_intent_id": ti.client_intent_id,
+    }
+    d.update(overrides)
+    return ctrl._full_ticket(d)
+
+
 # ============================================================ ① 全链路成功
 
 def test_full_chain_success():
@@ -329,8 +342,7 @@ def test_gpt4_emergency_after_cmd_write_not_silently_lost():
         # 先写 CALL_AUTHORIZED，再立刻写 EMERGENCY（更大 seq），EA 应以最大 seq 裁决
         ti = ctrl.result.intents[0]
         ctrl._cw.write(command_type=CMD_CALL_AUTHORIZED, batch_id="f3-gpt",
-                       tickets=[ctrl._full_ticket({"position_ticket": ti.ticket,
-                                                   "position_identifier": ti.identifier})],
+                       tickets=[auth_ticket(ctrl, ti.ticket)],
                        lease_version=ti.lease_version, grant_seq=ti.grant_seq,
                        emergency_epoch=ti.grant_epoch)
         ack = ctrl.emergency()  # 写 EMERGENCY_NOTICE（更大 seq）
@@ -373,10 +385,9 @@ def test_gpt6_stale_fields_rejected():
         ea.enter_critical_and_request("f3-gpt")
         ctrl.await_call_auth_request(timeout_s=2)
         ti = ctrl.result.intents[0]
-        # 伪造一帧：旧 grant_seq/epoch，但同一 intent —— EA 应拒绝下单
+        # 伪造一帧：旧 grant_seq/epoch（含逐票 f3_grant_seq），但同一 intent —— EA 应拒绝下单
         ctrl._cw.write(command_type=CMD_CALL_AUTHORIZED, batch_id="f3-gpt",
-                       tickets=[ctrl._full_ticket({"position_ticket": ti.ticket,
-                                                   "position_identifier": ti.identifier})],
+                       tickets=[auth_ticket(ctrl, ti.ticket, f3_grant_seq=ti.grant_seq + 99)],
                        lease_version=ti.lease_version, grant_seq=ti.grant_seq + 99,
                        emergency_epoch=ti.grant_epoch)
         time.sleep(0.15)
@@ -396,8 +407,7 @@ def test_gpt7_duplicate_authorize_once():
         ti = ctrl.result.intents[0]
         for _ in range(2):
             ctrl._cw.write(command_type=CMD_CALL_AUTHORIZED, batch_id="f3-gpt",
-                           tickets=[ctrl._full_ticket({"position_ticket": ti.ticket,
-                                                       "position_identifier": ti.identifier})],
+                           tickets=[auth_ticket(ctrl, ti.ticket)],
                            lease_version=ti.lease_version, grant_seq=ti.grant_seq,
                            emergency_epoch=ti.grant_epoch)
             time.sleep(0.08)

@@ -98,7 +98,12 @@ class XCBatchHeader(ctypes.Structure):
 
 
 class XCBatchTicket(ctypes.Structure):
-    """§6.3 命令明细。position_ticket 与 position_identifier 是两层语义（P0-2）。"""
+    """§6.3 命令明细。position_ticket 与 position_identifier 是两层语义（P0-2）。
+
+    F3 方案 C 增补（GPT P0-3）：在 reserved 之后追加逐票绑定字段，使 GRANT/CALL_AUTHORIZED
+    能逐张携带真实 position_identifier / grant_seq / lease_version / emergency_epoch /
+    client_intent_id，EA 逐张与本地 WAL 核对。F0 §6.3 既有字段顺序/类型不变，快车道 v1 不碰。
+    """
     _pack_ = 1
     _fields_ = [
         ("position_ticket", ctypes.c_uint64),       # 实际平仓目标
@@ -110,6 +115,11 @@ class XCBatchTicket(ctypes.Structure):
         ("volume_step", ctypes.c_double),           # 业务数值
         ("symbol", ctypes.c_ubyte * SYMBOL_BYTES),
         ("reserved", ctypes.c_ubyte * RESERVED_BYTES),
+        # ---- F3 增补：逐 ticket 身份绑定（GPT P0-3）----
+        ("f3_grant_seq", ctypes.c_uint64),
+        ("f3_lease_version", ctypes.c_uint64),
+        ("f3_emergency_epoch", ctypes.c_uint64),
+        ("f3_client_intent_id", ctypes.c_ubyte * BATCH_ID_BYTES),
     ]
 
 
