@@ -48,9 +48,12 @@ CMD_WAIT_MS = 20
 class SimEA:
     """模拟 EA 状态机：读命令、回 ACK；只有 CALL_AUTHORIZED 才下单。"""
 
-    def __init__(self, channel: BatchChannel, verbose: bool = False):
+    def __init__(self, channel: BatchChannel, verbose: bool = False, wal_path: str | None = None):
         self.ch = channel
         self.verbose = verbose
+        # GPT三轮：真实文件 WAL 路径——若提供, 身份持久化到 CSV 文件, 重启从文件恢复
+        #（而非仅内存镜像）, 用于验证 MQL5 WAL 文件断电恢复语义。None=纯内存模式。
+        self.wal_path = wal_path
         self.cr = CommandReader(channel.cmd_region)
         self.aw = AckWriter(channel.backend, channel.ack_region, channel.event)
         self.last_seq = -1
@@ -150,23 +153,141 @@ class SimEA:
         if not items:
             self._log("临界点无可请求的 ticket")
             return False
+        # GPT三轮 P0-1：先 WAL 落盘成功, 才发 ACK11；失败则不发（fail-closed）
+        if not self._wal_persist(batch_id, "GRANTED"):
+            self._log("CALL_AUTH_REQUEST 前 WAL 落盘失败, 拒绝发 ACK11（fail-closed）")
+            return False
         self._ack(ACK_CALL_AUTH_REQUEST, batch_id, items)
-        self._log(f"临界点发出 CALL_AUTH_REQUEST items={len(items)}")
+        self._log(f"临界点发出 CALL_AUTH_REQUEST items={len(items)} (WAL 已先落盘)")
         return True
 
+    # ---- GPT三轮 P0-2：真实文件级 WAL（临时文件+完整性校验+原子替换）----
+    def _wal_persist(self, batch_id: str, state: str):
+        """把该批次的逐票身份+状态写入文件 WAL（模拟 MQL5 WalPersistAll 的原子快照）。
+        返回 True=落盘成功；False=失败（调用方须 fail-closed）。"""
+        if not self.wal_path:
+            return True  # 纯内存模式：视为成功
+        import hashlib, os
+        keys = sorted([k for k in self.intent_identity if k[0] == batch_id], key=lambda x: x[1])
+        rows = []
+        for k in keys:
+            ident = self.intent_identity[k]
+            requested = 1 if k in self.auth_requests_sent else 0
+            authorized = 1 if k in self.call_authorized_seen else 0
+            rows.append("|".join([
+                str(k[1]), str(ident["identifier"]), ident["cid"], str(ident["lease"]),
+                str(ident["grant_seq"]), str(ident["epoch"]), str(requested), str(authorized),
+            ]))
+        body = "\n".join(rows)
+        checksum = hashlib.sha256(body.encode()).hexdigest()[:16]
+        header = f"WAL2|{batch_id}|{state}|{len(rows)}|{checksum}"
+        snapshot = header + "\n" + (body + "\n" if body else "")
+        tmp = self.wal_path + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                f.write(snapshot)
+                f.flush()
+                os.fsync(f.fileno())          # 等价于 FileFlush 强制落盘
+            # 回读校验完整性（票数/checksum/无重复票）
+            with open(tmp, "r", encoding="utf-8") as f:
+                lines = f.read().splitlines()
+            hf = lines[0].split("|")
+            if len(hf) < 5 or hf[0] != "WAL2" or int(hf[3]) != len(lines) - 1:
+                return False
+            reread_body = "\n".join(lines[1:])
+            if hashlib.sha256(reread_body.encode()).hexdigest()[:16] != hf[4]:
+                return False
+            tks = [r.split("|")[0] for r in lines[1:]]
+            if len(set(tks)) != len(tks):
+                return False
+            os.replace(tmp, self.wal_path)    # 原子替换（等价 FileMove）
+            return True
+        except Exception:
+            return False
+
+    def _wal_load(self, batch_id: str):
+        """从文件 WAL 校验并恢复。返回 (state, rows) 或 None（文件缺失/损坏 → 整批 UNKNOWN）。
+        rows: [{ticket,identifier,cid,lease,grant_seq,epoch,requested,authorized}]"""
+        if not self.wal_path:
+            return None
+        import hashlib, os
+        if not os.path.exists(self.wal_path):
+            return None
+        try:
+            with open(self.wal_path, "r", encoding="utf-8") as f:
+                lines = f.read().splitlines()
+            hf = lines[0].split("|")
+            if len(hf) < 5 or hf[0] != "WAL2" or hf[1] != batch_id:
+                return None
+            expected = int(hf[3]); checksum = hf[4]
+            if expected != len(lines) - 1:
+                return None
+            body = "\n".join(lines[1:])
+            if hashlib.sha256(body.encode()).hexdigest()[:16] != checksum:
+                return None
+            rows = []
+            seen = set()
+            for line in lines[1:]:
+                f_ = line.split("|")
+                if len(f_) < 8 or not f_[2] or int(f_[0]) == 0 or f_[0] in seen:
+                    return None
+                seen.add(f_[0])
+                rows.append({
+                    "ticket": int(f_[0]), "identifier": int(f_[1]), "cid": f_[2],
+                    "lease": int(f_[3]), "grant_seq": int(f_[4]), "epoch": int(f_[5]),
+                    "requested": f_[6] == "1", "authorized": f_[7] == "1",
+                })
+            return (hf[2], rows)
+        except Exception:
+            return None
+
     def simulate_restart(self, batch_id: str):
-        """GPT P0-2/P1-3：模拟 EA 重启。从本地持久化 WAL 恢复原 intent 身份，
-        绝不重新生成 cid；若调用权已消耗(call_attempted=1)结果不明 → 进入 UNKNOWN，
-        禁止重新发请求/重新授权/重复下单。返回恢复状态字符串。"""
+        """GPT三轮 P0-2/P0-5：模拟 EA 重启。优先从文件 WAL 校验恢复；
+        快照缺失/损坏 → 整批 UNKNOWN/FROZEN（不跳过坏行）；绝不重新生成 cid、不重发、不重下单。"""
+        # 先清空内存镜像，强制从文件恢复（真实断电语义）
+        loaded = self._wal_load(batch_id) if self.wal_path else None
+        if self.wal_path:
+            self.intent_identity.clear()
+            self.intents.clear()
+            self.auth_requests_sent.clear()
+            self.call_authorized_seen.clear()
+            self.unknown_recovering = False
+            self.frozen = False
+            if loaded is None:
+                # 文件缺失或损坏 → 整批 UNKNOWN/FROZEN
+                self.unknown_recovering = True
+                self.frozen = True
+                return "UNKNOWN_CORRUPT_WAL"
+            state, rows = loaded
+            for r in rows:
+                key = (batch_id, r["ticket"])
+                self.intent_identity[key] = {
+                    "identifier": r["identifier"], "cid": r["cid"], "lease": r["lease"],
+                    "grant_seq": r["grant_seq"], "epoch": r["epoch"],
+                }
+                self.intents[key] = r["cid"]
+                if r["requested"]:
+                    self.auth_requests_sent.add(key)
+                if r["authorized"]:
+                    self.call_authorized_seen.add(key)
+            keys = [k for k in self.intent_identity if k[0] == batch_id]
+            had_requested = any(k in self.auth_requests_sent for k in keys)
+            was_authorized = any(k in self.call_authorized_seen for k in keys)
+            self.poll_once_pending = True
+            # P0-5：FROZEN/REJECTED/在途/已授权 → UNKNOWN, 不重开请求入口
+            if state in ("FROZEN", "REJECTED", "SUBMITTED", "UNKNOWN") or (had_requested and not was_authorized):
+                self.unknown_recovering = True
+                return f"UNKNOWN_STATE_{state}"
+            return f"RESTORED_{state}_NO_RESEND"
+
+        # ---- 纯内存模拟（无文件 WAL）：保留旧语义 ----
         restored = [(k, v) for k, v in self.intent_identity.items() if k[0] == batch_id]
         if not restored:
             return "NO_INTENT"
-        # 若已进入"已请求授权"阶段，重启后不得再发请求（UNKNOWN 防重发）
         had_requested = any(k in self.auth_requests_sent for k, _ in restored)
         was_authorized = any(k in self.call_authorized_seen for k, _ in restored)
         self.poll_once_pending = True
         if had_requested and not was_authorized:
-            # 授权状态不明 → UNKNOWN：重新注入 auth_requests_sent 防重发，不重新下单
             self.unknown_recovering = True
             return "UNKNOWN_IN_FLIGHT_RECONCILING"
         return "RESTORED_NO_RESEND"
@@ -178,11 +299,15 @@ class SimEA:
         self._log(f"CMD type={ct} batch={bid} tickets={len(tickets)} seq={cmd['command_seq']}")
 
         if ct == CMD_EMERGENCY_NOTICE:
+            # GPT三轮 P0-3：急停只冻结执行, 不清在途请求标记、不清 UNKNOWN。
             self.frozen = True
             self.grant = None
             self.grant_lease.clear()
+            # 关键: 不清 auth_requests_sent / call_authorized_seen / unknown_recovering
+            if not self._wal_persist(bid, "FROZEN"):
+                self._log("EMERGENCY WAL 落盘失败（内存已 FROZEN, 在途标记保留）")
             self._ack(ACK_FENCE_REJECT, bid, [])
-            self._log("FROZEN, old grant discarded (in-flight request/authorization no longer accepted)")
+            self._log("FROZEN, in-flight markers PRESERVED (只冻结执行, 保留在途/UNKNOWN 到 F4)")
             return
 
         if self.frozen:
@@ -232,6 +357,10 @@ class SimEA:
                 "grant_seq": cmd["grant_seq"],
                 "fence_epoch_checked": cmd["emergency_epoch"],
             } for t in tickets]
+            # GPT三轮 P0-1：GRANT 身份先落 WAL 再回 ACK（落盘失败 fail-closed）
+            if not self._wal_persist(bid, "GRANTED"):
+                self._log("GRANT WAL 落盘失败, 拒绝 ACK_GRANTED（fail-closed）")
+                return
             self._ack(ACK_GRANTED, bid, items)
             self._log(f"grant stored seq={cmd['grant_seq']} epoch={cmd['emergency_epoch']} (仍未下单)")
             # 模拟 EA 到达临界点：默认收到 GRANT 后进入临界点并发请求（可关闭以手工控制时序）
@@ -240,6 +369,10 @@ class SimEA:
             return
 
         if ct == CMD_CALL_AUTHORIZED:
+            # GPT三轮 P0-4：UNKNOWN 硬门禁——重启后状态不明，任何旧 CMD7 都零下单
+            if self.unknown_recovering:
+                self._log("CMD7 被 UNKNOWN 硬门禁拒绝, 零下单（只走F4对账）")
+                return
             # 关键门禁（GPT 方案 C）：必须有持久化 grant、且逐条核验授权绑定字段与本地一致才下单
             if self.grant is None or self.grant[0] != bid:
                 self._log("CALL_AUTHORIZED 但无 grant，拒绝下单（fail-closed）")
@@ -250,6 +383,14 @@ class SimEA:
             hdr_epoch = int(cmd.get("emergency_epoch", -1))
             hdr_lease = int(cmd.get("lease_version", -1))
             items = []
+            # GPT三轮 P1-2：票数/唯一ticket/完整集合必须与本地 WAL 一一对应
+            local_keys = {k[1] for k in self.intent_identity if k[0] == bid}
+            frame_tk = [int(t["position_ticket"]) for t in tickets]
+            if (len(tickets) != len(local_keys)
+                    or len(set(frame_tk)) != len(frame_tk)
+                    or set(frame_tk) != local_keys):
+                self._log("CALL_AUTHORIZED 票数/重复票/集合不符, 整批拒绝（P1-2）")
+                return
             # GPT P0-3：先整批逐票预核对，任何一张身份字段不匹配 → 整批拒绝（fail-closed）
             ident = self.intent_identity
             all_match = True
@@ -292,14 +433,23 @@ class SimEA:
                     "call_attempted": 1,
                     "submit_intent_state": 3,
                 })
+            # GPT三轮：下单状态落 WAL；失败 → UNKNOWN（真实结果不明, 只走 F4, 不重发）
+            if not self._wal_persist(bid, "SUBMITTED"):
+                self.unknown_recovering = True
+                self._log("下单后 WAL 落盘失败 → UNKNOWN（只走 F4 对账）")
             if items:
                 self._ack(ACK_RESULT, bid, items)
                 self._log(f"orders_placed +{len(items)} total={self.orders_placed}")
             return
 
         if ct == CMD_CALL_AUTH_REJECTED:
-            self._log("CALL_AUTH_REJECTED，不下单（fail-closed）")
+            # GPT三轮 P1-1：拒绝 → 冻结本批, 不自行重试（协议 §8.5）
+            self.frozen = True
+            self.grant = None
             self.result_rejected = True
+            if not self._wal_persist(bid, "REJECTED"):
+                self._log("CALL_AUTH_REJECTED 状态 WAL 落盘失败（内存已 FROZEN）")
+            self._log("CALL_AUTH_REJECTED，冻结本批, 不自行重试（fail-closed）")
             return
 
         if ct == CMD_REVOKE:

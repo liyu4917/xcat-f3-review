@@ -315,16 +315,17 @@ class BatchLinkController:
                     raise AckMismatch(f"ticket={ti.ticket} lease_version 不一致（逐票绑定）")
             # GPT P0-1：批次级原子授权——一个 BEGIN IMMEDIATE 内整批校验+整批 0→1，
             # 任一失败整批回滚（不会留部分已授权状态）；与 EMERGENCY 争用同一把 DB 锁。
+            # GPT三轮 P1-3：最终授权条件全部在此原子事务内完成（六元/grant/fence/epoch/
+            # intent_state/call_attempted=0 + rowcount 总数==批次数）。事务提交成功即权威,
+            # 调用权已消耗。不再做提交后的 assert_call_authorized 二次查询——它会制造
+            # "事务已提交却按回滚处理"的状态矛盾（提交后失败不可能是回滚, 只能是外部篡改）。
             self.handoff.mark_call_attempted_batch(self.result.intents)
-            for ti in self.result.intents:
-                if not self.repo.assert_call_authorized(self.batch_id, self.tid,
-                                                        ti.ticket, ti.client_intent_id):
-                    raise LinkError(f"ticket={ti.ticket} 未获调用授权，禁止下发下单命令")
-        except (CallAttemptRejected, FenceRejected, StaleLeaseRejected, AckMismatch, LinkError) as ex:
-            # P1-2：校验/裁决失败明确下发 CALL_AUTH_REJECTED(8)，EA 冻结且不重试；
-            # 批次事务已回滚 → 所有 ticket 均未消耗调用权，可安全重新进入授权流程。
+        except (CallAttemptRejected, FenceRejected, StaleLeaseRejected, AckMismatch) as ex:
+            # P1-2：事务内校验/裁决失败 → 整批已回滚（一张调用权都没消耗），明确下发
+            # CALL_AUTH_REJECTED(8)，EA 冻结且不重试。此处异常只来自事务提交前。
             self._raise_call_auth_rejected()
             raise
+        # 事务已提交：调用权全部消耗，只有此刻才允许下发 CALL_AUTHORIZED。
         self.result.two_step_ok = True
 
     def _raise_call_auth_rejected(self) -> None:

@@ -219,3 +219,61 @@ worker                                   EA(MQL5)                      DB
 acc4 混合 lease、acc5 identifier≠ticket、acc6 EA 重启恢复、acc7 worker 崩溃 UNKNOWN、
 acc8 拒绝送达、acc9 CMD 覆盖、acc10 重复授权、acc11 30 票完整执行。
 四类证据（模拟 / 跨进程 / EA 编译 / MT5 真机）分别出证，互不替代。
+
+---
+
+## 9. 第三轮复核增补（WAL/UNKNOWN 恢复语义，v2.10）
+
+> 依据：GPT 对 `0e4059c` 的第三轮源码复核（4 P0 + 6 P1）。本节并入协议增补，不推翻 F0/F1/F2。
+
+### 9.1 P0-1 WAL 落盘顺序（不可倒置）
+
+- EA 到达临界点：`PreflightBatch 全通过 → 置 requested=true → WAL 落盘成功 → 才发布 ACK 11`。
+- **WAL 落盘失败：回滚 requested 内存标记、绝不发 ACK 11**（fail-closed），调用权不被 worker 裁决消耗。
+- 所有 `WalPersistAll()` 调用必须检查返回值；失败按所在阶段处理：
+  - 请求前/EXECUTE/GRANT：不回 ACK、不推进 command_seq；
+  - 下单后：进入 UNKNOWN（真实结果不明，只走 F4 对账，绝不重发）。
+
+### 9.2 P0-2 WAL 原子快照与损坏处理
+
+- WAL 用 `临时文件写完整快照 → FileFlush → 回读完整性校验 → 原子替换正式文件`（FileMove）。
+- 首行含 `WAL2|batch|state|expected_count|record_count|checksum`；数据行逐票带身份与 requested/authorized。
+- 完整性校验：记录数 == 预期票数、无重复 ticket、字段合法（ticket>0、cid≥8）、checksum 匹配。
+- 任何缺行 / 重复票 / 字段非法 / checksum 不符 → **整批 UNKNOWN/FROZEN，不跳过坏行继续执行**。
+
+### 9.3 P0-3 急停语义（不得清除在途历史）
+
+- EMERGENCY 只冻结**执行权限**（state=FROZEN、grant 失效），不得清 `requested[]`、不得清 UNKNOWN。
+- 已消耗调用权的票据保留在途身份直到 F4 对账；EA 重启不得因急停而误判为 GRANTED 重新开放请求入口。
+- 违反 F0「已消耗调用权不得重新授权」。
+
+### 9.4 P0-4 CMD7 的 UNKNOWN 硬门禁
+
+- `g_recoveryUnknown=true` 或 WAL 损坏时，**任何 CALL_AUTHORIZED 都不得触发 OrderSendAsync**，
+  即使旧授权帧字段全部匹配。UNKNOWN 只能走 F4 对账，不能靠重收旧命令恢复执行。
+
+### 9.5 P0-5 重启状态精确恢复
+
+- OnInit 按 WAL 快照 `state` 与逐票 requested/authorized 精确恢复：
+  - FROZEN / REJECTED / SUBMITTED / 在途未决 → UNKNOWN（禁请求、禁重下单）；
+  - PREPARED / GRANTED 且无在途 → 对应状态，等待 worker 重下发；
+  - 快照损坏 → FROZEN + UNKNOWN。
+- **不得无条件把有 WAL 的批次恢复为 GRANTED**。
+
+### 9.6 P1 补充
+
+- **P1-1 拒绝冻结**：CMD 8 → FROZEN + WAL 持久化 REJECTED，EA 不自行重试（协议 §8.5）。
+- **P1-2 集合校验**：CMD 7 执行前验证 `count == 本地票数`、ticket 唯一、集合与 WAL 一一对应；缺/重/多票整批拒绝。
+- **P1-3 事务口径**：最终授权条件全部在批次原子事务内完成；事务提交成功即权威（调用权已消耗），
+  不再做提交后的 `assert_call_authorized` 二次查询——避免"提交后失败却按回滚处理"的状态矛盾。
+- **P1-4 执行前复检**：每笔 `OrderSendAsync` 前再次确认 ticket 存在、magic 正确、
+  `POSITION_IDENTIFIER == WAL 持久化值`；不一致拒绝该票并进对账。
+- **P1-5 意图 ID**：`client_intent_id` 改为不可预测 128-bit UUIDv4（MathRand 混合多源 + 变体位），
+  不再用「时间+ticket」可预测格式。
+
+### 9.7 第三轮验收映射（13 项 pytest + 4 真机场景）
+
+见 `test_f3_gpt3.py`：P0-1 WAL 失败禁 ACK / ACK11 后崩溃 / P0-2 截断缺行重复坏 checksum /
+P0-3 急停在途保留 / P0-4 UNKNOWN 零下单 / P0-5 精确恢复 / P1-1 拒绝冻结 / P1-2 集合三类 /
+P1-3 事务口径源码断言 / P1-4+P1-5 源码断言 / 30 票文件 WAL 完整。
+真机 MQL5 WAL 断电恢复四场景见 `f3_wal_restart_mt5.md`（**未执行，需用户挂机取证，不冒充通过**）。

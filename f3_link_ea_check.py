@@ -116,9 +116,11 @@ check("G 逐单核验本地有 intent 才下单",
 check("G 一次性授权：收到授权后清除请求标记",
       "g_callAuthRequested = false" in src)
 check("G CALL_AUTH_REJECTED 分支不下单",
-      "CMD_CALL_AUTH_REJECTED" in src and "CALL_AUTH_REJECTED, 不下单" in src)
-check("G EMERGENCY 也清除请求标记（旧授权不复活）",
-      re.search(r"CMD_EMERGENCY_NOTICE[\s\S]{0,300}g_callAuthRequested = false", src) is not None)
+      "CMD_CALL_AUTH_REJECTED" in src and "CALL_AUTH_REJECTED, 冻结本批" in src)
+# GPT三轮 P0-3：急停语义反转——只冻结执行, 不再清 requested/UNKNOWN（旧检查要求清, 已作废）
+check("G EMERGENCY 冻结但不清除在途标记",
+      re.search(r"CMD_EMERGENCY_NOTICE[\s\S]{0,500}不清 g_intentRequested", src) is not None
+      and "只冻结执行" in src)
 
 # ---- H 组：编译期常量与窄化（本次编译报错回归防护）
 check("H 定义 PAGE_READWRITE 0x04（否则 undeclared identifier 编译失败）",
@@ -166,6 +168,43 @@ check("I P1-1 预检含 magic 与真实 identifier 匹配",
       'POSITION_IDENTIFIER' in src and 'PositionSelectByTicket(tk)' in src)
 check("I P1-3 逐票授权标记防重复下单",
       'g_intentAuthorized[ik]' in src)
+
+# ---- J 组：GPT 三轮复核（0e4059c）新增 P0/P1 铁律
+check("J P0-1 ACK11 前 WAL 先落盘且失败不发 ACK",
+      "CALL_AUTH_REQUEST 前 WAL 落盘失败" in src
+      and re.search(r"g_intentRequested\[i\] = true;[\s\S]{0,400}if\(!WalPersistAll\(\)\)[\s\S]{0,300}return\(false\)", src) is not None
+      and src.find("WalPersistAll()") < src.find("WriteAck(ACK_CALL_AUTH_REQUEST"))
+check("J P0-1 所有 WalPersistAll 调用检查返回值",
+      src.count("if(!WalPersistAll())") + src.count("if(!WalPersistAll())\n") >= 5
+      and "WalPersistAll();   //" not in src)
+check("J P0-2 WAL 临时文件 + 完整性校验 + 原子替换",
+      "WAL_TMP" in src and "WalValidateFile(" in src and "FileMove(WAL_TMP, 0, WAL_FILE, 0)" in src
+      and "FileFlush(fh)" in src)
+check("J P0-2 WAL 首行含批次/状态/预期票数/checksum",
+      'WAL2|%s|%d|%d|%d|%s' in src and "WalChecksum(" in src)
+check("J P0-2 快照校验含缺行/重复票/字段非法/checksum",
+      "n != expected" in src and "重复 ticket" in src and "StringLen(cid) < 8" in src
+      and "WalChecksum(body) != chk" in src)
+check("J P0-2 损坏整批 UNKNOWN/FROZEN 不跳过坏行",
+      "g_walCorrupt = true" in src and "不跳过坏行" in src)
+check("J P0-3 EMERGENCY 不清 requested 不清 UNKNOWN",
+      "不清 g_intentRequested" in src and "不清 g_recoveryUnknown" in src)
+check("J P0-3 EMERGENCY 保留在途身份到 F4",
+      "在途标记/UNKNOWN 保留" in src)
+check("J P0-4 CMD7 UNKNOWN 硬门禁（零下单）",
+      "g_recoveryUnknown || g_walCorrupt" in src and "UNKNOWN/WAL损坏 硬门禁拒绝" in src)
+check("J P0-5 OnInit 按快照状态恢复非无条件 GRANTED",
+      "WAL_ST_FROZEN" in src and "WAL_ST_REJECTED" in src and "WAL_ST_SUBMITTED" in src
+      and "非无条件" not in src and "g_walBatchState == WAL_ST_GRANTED" in src)
+check("J P1-1 CMD8 冻结本批+持久化拒绝+禁重试",
+      "g_state = \"FROZEN\"" in src and "WAL_ST_REJECTED" in src and "不自行重试" in src)
+check("J P1-2 CMD7 票数/唯一ticket/完整集合校验",
+      "count != g_intentCount" in src and "ticket 重复/缺失/额外" in src)
+check("J P1-4 每笔下单前复检 POSITION_IDENTIFIER",
+      "POSITION_IDENTIFIER 执行前变化" in src and "g_intentIdentifiers[ik]" in src)
+check("J P1-5 GenClientIntentId 不可预测(MathRand+UUIDv4变体)",
+      "MathSrand(seed)" in src and "0x00004000" in src and "0x80000000" in src
+      and "可预测格式" in src)  # 注释声明"不再用时间+ticket可预测格式"
 
 # ---- 输出
 passed = sum(1 for _, ok, _ in checks if ok)

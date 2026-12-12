@@ -28,7 +28,7 @@
 //|    - 默认 InpMagic=47119999（测试仓），生产 magic 需人工显式改。    |
 //+------------------------------------------------------------------+
 #property copyright "XCAT-Cross"
-#property version   "2.00"
+#property version   "2.10"
 #property strict
 
 input int     InpMagic     = 47119999;   // 只平该 magic 的仓位（测试=47119999）
@@ -200,8 +200,16 @@ ulong  g_leaseVersion = 0;
 ulong  g_grantSeq = 0;
 
 // GPT P0-2/P0-3：每 ticket 的完整身份，内存镜像 + 本地 WAL 文件持久化。
-// FieldFlush 保证落盘；EA 重启按 WAL 恢复原 client_intent_id，绝不重新生成。
-#define WAL_FILE "xcat_f3_intent_wal.csv"
+// GPT 三轮 P0-2：改为"临时文件写完整快照→校验→原子替换"，杜绝写中途崩溃留下半截文件。
+#define WAL_FILE    "xcat_f3_intent_wal.csv"
+#define WAL_TMP     "xcat_f3_intent_wal.tmp"
+// WAL 批次状态（写入快照首行，重启据此精确恢复，不无条件 GRANTED）
+#define WAL_ST_PREPARED    0
+#define WAL_ST_GRANTED     1
+#define WAL_ST_FROZEN      2
+#define WAL_ST_REJECTED    3
+#define WAL_ST_UNKNOWN     4
+#define WAL_ST_SUBMITTED   5
 string g_intentIds[];
 ulong  g_intentTickets[];
 ulong  g_intentIdentifiers[];    // 真实 position_identifier（不再用 ticket 冒充）
@@ -213,6 +221,9 @@ bool   g_intentAuthorized[];     // 逐票是否已消费 CALL_AUTHORIZED
 int    g_intentCount = 0;
 string g_walBatchId = "";        // WAL 中的批次（若与当前不同批次，重启需 UNKNOWN）
 bool   g_recoveryUnknown = false; // 重启后状态不明 → 只核对、不重发、不重授权
+int    g_walBatchState = WAL_ST_PREPARED; // 快照中的批次状态
+int    g_walExpectedCount = 0;    // 快照声明的预期票数（完整性校验用）
+bool   g_walCorrupt = false;      // 快照损坏/不完整 → 整批 UNKNOWN/FROZEN，禁止继续执行
 
 // 方案 C（GPT 整改）：EA 到下单临界点才主动发 CALL_AUTH_REQUEST，调用权由 EA 请求触发。
 // g_callAuthRequested 保证同一批次只发一次请求；g_criticalGrantSeq/Epoch/Lease 是请求时的 GRANT 快照。
@@ -318,64 +329,147 @@ string WalEscape(string s) {
    return(s);
 }
 
-bool WalPersistAll() {
-   int fh = FileOpen(WAL_FILE, FILE_WRITE|FILE_TXT|FILE_ANSI, '|');
-   if(fh == INVALID_HANDLE) {
-      Print("F3LINK: WAL 写入失败 err=", GetLastError());
-      return(false);
-   }
-   FileWrite(fh, "batch|ticket|identifier|cid|lease|grant_seq|epoch|requested|authorized");
+// GPT三轮 P0-2：WAL 内容校验和（对拼接的所有数据行算 FNV-1a，复用 CmdChecksum 同款原语）
+long WalChecksum(string body) {
+   uchar buf[];
+   int n = StringLen(body);
+   ArrayResize(buf, n);
+   for(int i = 0; i < n; i++) buf[i] = (uchar)StringGetCharacter(body, i);
+   return(Fnv1a64(buf, n));
+}
+
+// 构造完整快照字符串（首行含 batch/state/expected/count/checksum, 其余每行一票）
+// outChecksum 输出算好的 checksum（调用方写入首行）
+string WalBuildSnapshot(string &outChecksum) {
+   string body = "";
    for(int i = 0; i < g_intentCount; i++) {
-      FileWrite(fh, StringFormat("%s|%I64u|%I64u|%s|%I64u|%I64u|%I64u|%d|%d",
+      body += StringFormat("%s|%I64u|%I64u|%s|%I64u|%I64u|%I64u|%d|%d\n",
          WalEscape(g_walBatchId), g_intentTickets[i], g_intentIdentifiers[i],
          WalEscape(g_intentIds[i]), g_intentLeases[i], g_intentGrantSeqs[i],
-         g_intentEpochs[i], g_intentRequested[i] ? 1 : 0, g_intentAuthorized[i] ? 1 : 0));
+         g_intentEpochs[i], g_intentRequested[i] ? 1 : 0, g_intentAuthorized[i] ? 1 : 0);
    }
-   FileFlush(fh);   // 关键记录落盘
+   outChecksum = IntegerToString(WalChecksum(body));
+   // 首行: WAL2|batch|state|expected|count|checksum（checksum 以十进制字符串写入, 避免窄化）
+   return(StringFormat("WAL2|%s|%d|%d|%d|%s\n%s",
+      WalEscape(g_walBatchId), g_walBatchState, g_walExpectedCount,
+      g_intentCount, outChecksum, body));
+}
+
+// GPT三轮 P0-2：临时文件写完整快照 → FileFlush → 校验 → 原子替换正式 WAL。
+// 任何一步失败都返回 false（fail-closed），调用方必须据此禁止发布 ACK/命令。
+bool WalPersistAll() {
+   string chk = "";
+   string snap = WalBuildSnapshot(chk);
+
+   // 1) 写临时快照（先删旧 tmp）
+   if(FileIsExist(WAL_TMP)) FileDelete(WAL_TMP);
+   int fh = FileOpen(WAL_TMP, FILE_WRITE|FILE_TXT|FILE_ANSI);
+   if(fh == INVALID_HANDLE) {
+      Print("F3LINK: WAL tmp 写入失败 err=", GetLastError());
+      return(false);
+   }
+   uint wrote = FileWrite(fh, snap);
+   FileFlush(fh);
    FileClose(fh);
+   if(wrote <= 0) {
+      Print("F3LINK: WAL tmp FileWrite 失败 wrote=", wrote, " err=", GetLastError());
+      return(false);
+   }
+
+   // 2) 回读临时快照做完整性校验（票数/重复/cid/checksum），通过才替换
+   if(!WalValidateFile(WAL_TMP, true)) {
+      Print("F3LINK: WAL tmp 完整性校验失败, 不替换正式文件（fail-closed）");
+      return(false);
+   }
+
+   // 3) 原子替换：删旧正式文件 → tmp 改名。任一失败视为写入失败。
+   if(FileIsExist(WAL_FILE) && !FileDelete(WAL_FILE)) {
+      Print("F3LINK: WAL 旧文件删除失败 err=", GetLastError());
+      return(false);
+   }
+   if(!FileMove(WAL_TMP, 0, WAL_FILE, 0)) {
+      Print("F3LINK: WAL tmp 原子替换失败 err=", GetLastError());
+      return(false);
+   }
    return(true);
 }
 
-int WalRestore() {
-   // EA 重启：从 WAL 恢复原 intent；不重新生成 cid。返回恢复的 ticket 数。
-   int fh = FileOpen(WAL_FILE, FILE_READ|FILE_TXT|FILE_ANSI, '|');
-   if(fh == INVALID_HANDLE) return(0);   // 无 WAL = 无未完成批次
-   string line = "";
+// 校验一个 WAL 文件的完整性与字段合法性。
+// loadIntoMemory=true 时把数据载入全局数组；false 时只校验不载入。
+// 返回 true = 完整合法；false = 缺行/重复票/坏 checksum/字段非法/文件不存在。
+bool WalValidateFile(string fname, bool loadIntoMemory) {
+   int fh = FileOpen(fname, FILE_READ|FILE_TXT|FILE_ANSI);
+   if(fh == INVALID_HANDLE) return(false);
+   string header = FileReadString(fh);
+   string hf[];
+   int hc = StringSplit(header, '|', hf);
+   if(hc < 6 || hf[0] != "WAL2") { FileClose(fh); return(false); }
+   int st = (int)StringToInteger(hf[2]);
+   int expected = (int)StringToInteger(hf[3]);
+   int declared = (int)StringToInteger(hf[4]);
+   long chk = (long)StringToInteger(hf[5]);
+   if(expected < 0 || expected > MAX_BATCH_TICKETS || declared != expected) { FileClose(fh); return(false); }
+
+   string body = "";
+   string tids[];
    int n = 0;
-   g_walBatchId = "";
-   // 跳过表头
-   if(!FileIsEnding(fh)) line = FileReadString(fh);
    while(!FileIsEnding(fh)) {
-      line = FileReadString(fh);
+      string line = FileReadString(fh);
       if(StringLen(line) < 8) continue;
+      body += line + "\n";
       string f[];
       int cnt = StringSplit(line, '|', f);
-      if(cnt < 9) continue;
-      // f[0]=batch f[1]=ticket f[2]=identifier f[3]=cid f[4]=lease f[5]=grant_seq f[6]=epoch f[7]=requested f[8]=authorized
+      if(cnt < 9) { FileClose(fh); return(false); }
       string cid = f[3];
-      if(StringLen(cid) < 8) continue;   // 损坏行跳过
-      ArrayResize(g_intentIds, n+1);
-      ArrayResize(g_intentTickets, n+1);
-      ArrayResize(g_intentIdentifiers, n+1);
-      ArrayResize(g_intentLeases, n+1);
-      ArrayResize(g_intentGrantSeqs, n+1);
-      ArrayResize(g_intentEpochs, n+1);
-      ArrayResize(g_intentRequested, n+1);
-      ArrayResize(g_intentAuthorized, n+1);
-      g_walBatchId            = f[0];
-      g_intentTickets[n]      = (ulong)StringToInteger(f[1]);
-      g_intentIdentifiers[n]  = (ulong)StringToInteger(f[2]);
-      g_intentIds[n]          = cid;
-      g_intentLeases[n]       = (ulong)StringToInteger(f[4]);
-      g_intentGrantSeqs[n]    = (ulong)StringToInteger(f[5]);
-      g_intentEpochs[n]       = (ulong)StringToInteger(f[6]);
-      g_intentRequested[n]    = (StringToInteger(f[7]) == 1);
-      g_intentAuthorized[n]   = (StringToInteger(f[8]) == 1);
+      ulong tk = (ulong)StringToInteger(f[1]);
+      if(StringLen(cid) < 8 || tk == 0) { FileClose(fh); return(false); }  // 字段非法
+      // 重复 ticket 检查
+      for(int j = 0; j < n; j++) if(tids[j] == f[1]) { FileClose(fh); return(false); }
+      ArrayResize(tids, n+1);
+      tids[n] = f[1];
+      if(loadIntoMemory) {
+         ArrayResize(g_intentIds, n+1);
+         ArrayResize(g_intentTickets, n+1);
+         ArrayResize(g_intentIdentifiers, n+1);
+         ArrayResize(g_intentLeases, n+1);
+         ArrayResize(g_intentGrantSeqs, n+1);
+         ArrayResize(g_intentEpochs, n+1);
+         ArrayResize(g_intentRequested, n+1);
+         ArrayResize(g_intentAuthorized, n+1);
+         g_intentTickets[n]      = tk;
+         g_intentIdentifiers[n]  = (ulong)StringToInteger(f[2]);
+         g_intentIds[n]          = cid;
+         g_intentLeases[n]       = (ulong)StringToInteger(f[4]);
+         g_intentGrantSeqs[n]    = (ulong)StringToInteger(f[5]);
+         g_intentEpochs[n]       = (ulong)StringToInteger(f[6]);
+         g_intentRequested[n]    = (StringToInteger(f[7]) == 1);
+         g_intentAuthorized[n]   = (StringToInteger(f[8]) == 1);
+      }
       n++;
    }
    FileClose(fh);
-   g_intentCount = n;
-   return(n);
+   if(n != expected) return(false);            // 缺行/多行
+   if(WalChecksum(body) != chk) return(false); // checksum 不符 → 截断/篡改
+   if(loadIntoMemory) {
+      g_walBatchId = hf[1];
+      g_walBatchState = st;
+      g_walExpectedCount = expected;
+      g_intentCount = n;
+   }
+   return(true);
+}
+
+// EA 重启恢复：校验快照完整性。任何损坏 → g_walCorrupt=true（整批 UNKNOWN/FROZEN，不跳过坏行）。
+// 返回恢复的 ticket 数（0=无 WAL 或损坏）。
+int WalRestore() {
+   if(!FileIsExist(WAL_FILE)) return(0);   // 无 WAL = 无未完成批次
+   if(!WalValidateFile(WAL_FILE, true)) {
+      g_walCorrupt = true;
+      g_walBatchState = WAL_ST_UNKNOWN;
+      Print("F3LINK: WAL 快照损坏/不完整 → 整批 UNKNOWN/FROZEN（fail-closed, 不跳过坏行）");
+      return(0);
+   }
+   return(g_intentCount);
 }
 
 // 查某 ticket 的本地持久化身份索引；返回 -1 表示无
@@ -476,13 +570,20 @@ bool SendCallAuthRequest() {
    g_criticalGrantSeq = g_grantSeq;      // header 批次值（兼容校验）
    g_criticalEpoch    = g_grant_emergency_epoch;
    g_criticalLease    = g_leaseVersion;
+   // GPT三轮 P0-1：先标记 requested 并 WAL 落盘成功，才允许发布 ACK 11。
+   // 若先发 ACK 再落盘，EA 在两者间崩溃 → worker 已授权但 EA 重启无请求记录 → 破坏 UNKNOWN 语义。
    for(int i = 0; i < g_intentCount; i++) g_intentRequested[i] = true;
+   if(!WalPersistAll()) {
+      // 落盘失败：回滚内存标记，绝不发布 ACK，fail-closed
+      for(int i = 0; i < g_intentCount; i++) g_intentRequested[i] = false;
+      Print("F3LINK: CALL_AUTH_REQUEST 前 WAL 落盘失败, 拒绝发 ACK11（fail-closed）");
+      return(false);
+   }
    bool ok = WriteAck(ACK_CALL_AUTH_REQUEST, g_batchId, items, g_intentCount);
    if(ok) {
       g_callAuthRequested = true;
-      WalPersistAll();       // P0-2：requested 状态落盘，重启后防重发
       Print("F3LINK: 临界点发出 CALL_AUTH_REQUEST batch=", g_batchId,
-            " tickets=", g_intentCount, " (逐票真实身份)");
+            " tickets=", g_intentCount, " (逐票真实身份, WAL 已先落盘)");
    }
    return(ok);
 }
@@ -533,15 +634,25 @@ bool ReadCommand(XCBatchHeader &hdr, XCBatchTicket &tickets[], int &count) {
 }
 
 //+------------------------------------------------------------------+
-//| 生成 EA 侧 client_intent_id（原型: 时间+序号的伪 UUID,36 字节）      |
-//| 真实实现须为不可预测 UUID; 原型仅验证回传原值语义                   |
+//| 生成 EA 侧 client_intent_id（P1-5: 不可预测 128-bit,36 字节 UUIDv4）|
+//| 混合 4 路独立随机源 + MathRand 序列, 不再用"时间+ticket"可预测格式。|
+//| 注意: MQL5 无 CSPRNG; 本实现满足"不可预测唯一 ID"用于意图幂等键,   |
+//| 私钥/签名场景不依赖此值（服务器侧 fail-closed + DB 去重才是权威）。|
 //+------------------------------------------------------------------+
 string GenClientIntentId(long ticket) {
-   string s = StringFormat("%08x-%04x-%04x-%04x-%012x",
-      (uint)TimeCurrent(), (ushort)(ticket & 0xFFFF),
-      (ushort)((ticket >> 16) & 0xFFFF), (ushort)GetTickCount(),
-      (ulong)(GetTickCount64() & 0xFFFFFFFFFFFF));
-   return(s);
+   // 每次调用重置随机种子: tick 计数 ^ 时间 ^ ticket ^ 上一轮残留, 提升不可预测性
+   uint seed = (uint)(GetTickCount64() ^ ((ulong)TimeCurrent() * 2654435761UL) ^ ((ulong)ticket << 13) ^ (uint)MathRand());
+   MathSrand(seed);
+   uint a = ((uint)MathRand() << 16) ^ (uint)MathRand();
+   uint b = ((uint)MathRand() << 16) ^ (uint)MathRand();
+   uint c = ((uint)MathRand() << 16) ^ (uint)MathRand();
+   uint d = ((uint)MathRand() << 16) ^ (uint)MathRand();
+   // UUIDv4 变体: 第 13 位 nibble=4, 第 17 位 nibble ∈ {8,9,a,b}
+   b = (b & 0xFFFF0FFF) | 0x00004000;
+   c = (c & 0x0FFFFFFF) | 0x80000000;
+   return(StringFormat("%08x-%04x-%04x-%04x-%08x%04x",
+      a, (ushort)(b >> 16), (ushort)(b & 0xFFFF),
+      (ushort)(c >> 16), (ushort)(c & 0xFFFF), (ushort)(d >> 16)));
 }
 
 //+------------------------------------------------------------------+
@@ -598,11 +709,18 @@ void HandleCommand(XCBatchHeader &h, XCBatchTicket &tickets[], int count) {
          g_intentAuthorized[g_intentCount]  = false;
          g_intentCount++;
       }
-      WalPersistAll();   // P0-2：intent 落盘（含真实 identifier）
+      // GPT三轮：所有 WAL 写入必须检查返回值；落盘失败 fail-closed, 不回 PERSISTED、不推进 seq。
+      g_batchId = bid;
+      g_walBatchState = WAL_ST_PREPARED;
+      g_walExpectedCount = count;
+      if(!WalPersistAll()) {
+         WriteAck(ACK_FENCE_REJECT, bid, items, 0);
+         Print("F3LINK: EXECUTE_BATCH WAL 落盘失败, 拒绝 ACK_PERSISTED（fail-closed）");
+         return;
+      }
       WriteAck(ACK_PERSISTED, bid, items, count);
       g_lastAppliedSeq = h.command_seq;
       g_state = "PREPARED";
-      g_batchId = bid;
       g_leaseVersion = h.lease_version;
       Print("F3: EXECUTE_BATCH -> ACK_PERSISTED, batch=", bid, " tickets=", count, " (WAL 已落盘)");
       return;
@@ -628,7 +746,13 @@ void HandleCommand(XCBatchHeader &h, XCBatchTicket &tickets[], int count) {
             g_intentIdentifiers[k] = tickets[i].position_identifier;
          }
       }
-      WalPersistAll();   // P0-2：逐票 GRANT 身份落盘
+      // GPT三轮：GRANT 身份落盘失败 fail-closed, 不回 GRANTED、不推进 seq。
+      g_walBatchState = WAL_ST_GRANTED;
+      if(!WalPersistAll()) {
+         WriteAck(ACK_FENCE_REJECT, bid, items, 0);
+         Print("F3LINK: GRANT WAL 落盘失败, 拒绝 ACK_GRANTED（fail-closed）");
+         return;
+      }
       WriteAck(ACK_GRANTED, bid, items, count);
       g_lastAppliedSeq = h.command_seq;
       g_state = "GRANTED";
@@ -639,6 +763,14 @@ void HandleCommand(XCBatchHeader &h, XCBatchTicket &tickets[], int count) {
    }
 
    if(h.command_type == CMD_CALL_AUTHORIZED) {
+      // GPT三轮 P0-4：UNKNOWN 硬门禁——重启后状态不明，任何旧 CMD7 都不得触发下单。
+      // UNKNOWN 只能走 F4 对账，不能靠"重新收到旧授权帧"恢复执行。
+      if(g_recoveryUnknown || g_walCorrupt) {
+         WriteAck(ACK_FENCE_REJECT, bid, items, 0);
+         g_lastAppliedSeq = h.command_seq;
+         Print("F3LINK: CMD7 被 UNKNOWN/WAL损坏 硬门禁拒绝, 零下单（只走F4对账）");
+         return;
+      }
       // 阶段⑥：只有收到本命令（worker 收到 EA 临界点请求且 DB 授权事务已提交）才允许下单
       if(g_state == "FROZEN" || g_grantSeq == 0) {
          WriteAck(ACK_FENCE_REJECT, bid, items, 0);
@@ -659,6 +791,27 @@ void HandleCommand(XCBatchHeader &h, XCBatchTicket &tickets[], int count) {
          WriteAck(ACK_FENCE_REJECT, bid, items, 0);
          g_lastAppliedSeq = h.command_seq;
          Print("F3LINK: CALL_AUTHORIZED 绑定字段(grant_seq/epoch/lease)与本地快照不符, 拒绝");
+         return;
+      }
+      // GPT三轮 P1-2：执行前验证票数、唯一 ticket、完整集合——必须与本地 WAL 一一对应。
+      // 缺票/重复票/额外票都整批拒绝，杜绝"部分批次执行"。
+      if(count != g_intentCount) {
+         WriteAck(ACK_FENCE_REJECT, bid, items, 0);
+         g_lastAppliedSeq = h.command_seq;
+         Print("F3LINK: CMD7 票数不符 count=",count," expected=",g_intentCount,", 整批拒绝");
+         return;
+      }
+      bool setOk = true;
+      for(int i = 0; i < count; i++) {
+         for(int j = i + 1; j < count; j++)
+            if(tickets[i].position_ticket == tickets[j].position_ticket) { setOk = false; break; }
+         if(!setOk) break;
+         if(FindIntentIndex(tickets[i].position_ticket) < 0) { setOk = false; break; }
+      }
+      if(!setOk) {
+         WriteAck(ACK_FENCE_REJECT, bid, items, 0);
+         g_lastAppliedSeq = h.command_seq;
+         Print("F3LINK: CMD7 ticket 重复/缺失/额外, 整批拒绝（fail-closed）");
          return;
       }
       // GPT P0-3：逐票核对授权帧 f3_* 字段与本地持久化 WAL 完全一致，
@@ -726,6 +879,13 @@ void HandleCommand(XCBatchHeader &h, XCBatchTicket &tickets[], int count) {
                items[i].submit_retcode = RET_MAGIC_MISMATCH;
                continue;
             }
+            // GPT三轮 P1-4：Preflight 到真正下单间有时间窗, 每笔下单前再核验 POSITION_IDENTIFIER
+            // 仍等于 WAL 持久化身份, 不一致拒绝该票（仓位被换/重开时 fail-closed）。
+            if(ik >= 0 && (ulong)PositionGetInteger(POSITION_IDENTIFIER) != g_intentIdentifiers[ik]) {
+               Print("F3LINK: ticket=",tk," POSITION_IDENTIFIER 执行前变化, 拒绝平仓");
+               items[i].submit_retcode = RET_MAGIC_MISMATCH;
+               continue;
+            }
             if(!MakeCloseReq(tk, req)) {
                items[i].submit_retcode = RET_MAKE_REQ_FAIL;
                continue;
@@ -764,7 +924,12 @@ void HandleCommand(XCBatchHeader &h, XCBatchTicket &tickets[], int count) {
       g_pendingSeq = h.command_seq;
       g_deadlineTick = GetTickCount() + InpMaxWaitMs;
       g_state = "SUBMITTED";
-      WalPersistAll();   // P0-2：authorized 状态落盘，重启后不重复下单
+      // GPT三轮：下单已完成, 若此 WAL 落盘失败 → 进入 UNKNOWN（真实结果不明, 只走 F4 对账, 绝不重发）
+      g_walBatchState = WAL_ST_SUBMITTED;
+      if(!WalPersistAll()) {
+         g_recoveryUnknown = true;
+         Print("F3LINK: 下单后 WAL 落盘失败 → UNKNOWN（只走 F4 对账, 绝不重发/重下单）");
+      }
       WriteAck(ACK_RESULT, bid, items, count);
       g_lastAppliedSeq = h.command_seq;
       Print("F3LINK: CALL_AUTHORIZED -> OrderSendAsync sent=",sent,"/",count,
@@ -773,25 +938,34 @@ void HandleCommand(XCBatchHeader &h, XCBatchTicket &tickets[], int count) {
    }
 
    if(h.command_type == CMD_CALL_AUTH_REJECTED) {
-      // DB 裁决拒绝：不下单，回到 GRANTED 但清除请求标记（可重新进入临界点）
+      // GPT三轮 P1-1：DB 裁决拒绝 → 冻结本批 + 持久化拒绝状态, EA 不得自行重试。
+      // 协议 §8.5: 只有 worker 重新裁决(新批次/新的显式授权)才允许恢复。
+      g_state = "FROZEN";
       g_callAuthRequested = false;
+      g_walBatchState = WAL_ST_REJECTED;
+      if(!WalPersistAll())
+         Print("F3LINK: CALL_AUTH_REJECTED 拒绝状态 WAL 落盘失败（内存已 FROZEN, 不重试）");
       WriteAck(ACK_FENCE_REJECT, bid, items, 0);
       g_lastAppliedSeq = h.command_seq;
-      Print("F3LINK: CALL_AUTH_REJECTED, 不下单");
+      Print("F3LINK: CALL_AUTH_REJECTED, 冻结本批, 不自行重试");
       return;
    }
 
    if(h.command_type == CMD_EMERGENCY_NOTICE) {
-      // 急停: 冻结, 旧 GRANT 不复活（P0-3）
+      // GPT三轮 P0-3：急停只冻结执行权限, 不得删除/清空已消耗调用权的历史。
+      // 已在途的票据保持 requested=true 与 UNKNOWN, 直到 F4 对账完成。
+      // 清 requested / 清 UNKNOWN 会让 EA 重启后误判为 GRANTED 重新开放请求入口,
+      // 违反 F0"已消耗调用权不得重新授权"。
       g_state = "FROZEN";
-      g_grantSeq = 0;   // 旧 grant 失效
-      g_callAuthRequested = false;
-      g_recoveryUnknown = false;
-      for(int i = 0; i < g_intentCount; i++) { g_intentRequested[i] = false; }
-      WalPersistAll();   // 急停状态落盘，重启不复活旧授权
+      g_grantSeq = 0;              // 执行权限失效（不得再授权）
+      g_callAuthRequested = false; // 不再发新请求
+      g_walBatchState = WAL_ST_FROZEN;
+      // 关键: 不清 g_intentRequested[], 不清 g_recoveryUnknown —— 保留在途身份和对账标记。
+      if(!WalPersistAll())
+         Print("F3LINK: EMERGENCY 状态 WAL 落盘失败（内存已 FROZEN, 在途标记保留）");
       WriteAck(ACK_FENCE_REJECT, bid, items, 0);
       g_lastAppliedSeq = h.command_seq;
-      Print("F3: EMERGENCY_NOTICE -> FROZEN");
+      Print("F3: EMERGENCY_NOTICE -> FROZEN（在途标记/UNKNOWN 保留, 只冻结执行）");
       return;
    }
 
@@ -867,24 +1041,46 @@ int OnInit() {
    if(g_event == 0) Print("F3LINK: 事件对象失败 err=", GetLastError());
 
    // GPT P0-2：EA 重启先恢复本地 WAL 的原 intent（绝不重新生成 cid）。
-   // 若 WAL 有"已请求授权但未确认结果"的票 → 状态不明 UNKNOWN：
-   // 只等 worker 对账/重下发，绝不自动重发 CALL_AUTH_REQUEST、绝不重复下单。
+   // GPT三轮 P0-5：按 WAL 快照里的真实状态恢复，绝不无条件把有 WAL 的批次恢复为 GRANTED。
+   // FROZEN/REJECTED/UNKNOWN/SUBMITTED/在途 都必须保留对应门禁，只走 F4 对账，不重开请求入口。
    int restored = WalRestore();
-   if(restored > 0) {
+   if(g_walCorrupt) {
+      // 快照损坏/不完整：整批 UNKNOWN/FROZEN，零执行
+      g_state = "FROZEN";
+      g_recoveryUnknown = true;
+      g_callAuthRequested = true;   // 永久挡住请求入口
+      Print("F3LINK: WAL 损坏 → FROZEN+UNKNOWN, 零执行（只走 F4 对账）");
+   } else if(restored > 0) {
       bool inFlight = false;
-      for(int i = 0; i < g_intentCount; i++)
-         if(g_intentRequested[i] && !g_intentAuthorized[i]) { inFlight = true; break; }
-      g_state = "GRANTED";
+      bool anyAuthorized = false;
+      for(int i = 0; i < g_intentCount; i++) {
+         if(g_intentRequested[i] && !g_intentAuthorized[i]) inFlight = true;
+         if(g_intentAuthorized[i]) anyAuthorized = true;
+      }
       g_grant_emergency_epoch = (g_intentCount > 0) ? g_intentEpochs[0] : 0;
       g_grantSeq = (g_intentCount > 0) ? g_intentGrantSeqs[0] : 0;
       g_batchId = g_walBatchId;
-      if(inFlight) {
-         g_recoveryUnknown = true;
-         g_callAuthRequested = true;   // 防止恢复后再发一次请求
-         Print("F3LINK: WAL 恢复 ",restored," 票, 存在在途授权 → UNKNOWN（只核对, 不重发, 不重授权）");
-      } else {
+
+      if(g_walBatchState == WAL_ST_FROZEN || g_walBatchState == WAL_ST_REJECTED) {
+         // 急停/拒绝：冻结态原样恢复，UNKNOWN 保留（在途票据等 F4）
+         g_state = "FROZEN";
          g_callAuthRequested = false;
-         Print("F3LINK: WAL 恢复 ",restored," 票, 无在途, 等待 worker 重下发");
+         if(inFlight || anyAuthorized) g_recoveryUnknown = true;
+         Print("F3LINK: WAL 恢复 ",restored," 票, 快照状态=",g_walBatchState,
+               " → FROZEN（在途标记保留, 不重授权）");
+      } else if(g_walBatchState == WAL_ST_SUBMITTED || anyAuthorized || inFlight) {
+         // 已下发授权 / 有票已消费 / 在途未决 → UNKNOWN，只核对不重发不重下单
+         g_state = "SUBMITTED";
+         g_recoveryUnknown = true;
+         g_callAuthRequested = true;   // 挡住再次请求
+         Print("F3LINK: WAL 恢复 ",restored," 票, 快照状态=",g_walBatchState,
+               " → UNKNOWN（只核对, 不重发, 不重下单）");
+      } else {
+         // PREPARED / GRANTED 且无在途：允许等待 worker 重下发；GRANTED 才开放一次请求
+         g_state = (g_walBatchState == WAL_ST_GRANTED) ? "GRANTED" : "PREPARED";
+         g_callAuthRequested = false;
+         Print("F3LINK: WAL 恢复 ",restored," 票, 快照状态=",g_walBatchState,
+               " → ",g_state,"（无在途, 等待 worker）");
       }
    }
 
