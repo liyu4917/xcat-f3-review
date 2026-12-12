@@ -95,6 +95,10 @@ class LinkResult:
     reconciled: bool = False
     rejected: bool = False               # 收到 CALL_AUTH_REJECTED（fail-closed）
     reject_reason: Optional[str] = None  # GPT四轮 P1-1：拒绝/无法识别身份的原因（不静默悬空）
+    worker_frozen: bool = False          # GPT五轮 P1-2：worker 侧真实冻结硬门禁（不可再裁决/授权）
+    worker_freeze_reason: Optional[str] = None
+    cmd_write_failed: bool = False       # GPT五轮 P1-1：CMD8 写入失败的明确故障状态
+    cmd_write_error: Optional[str] = None
     recovery: Optional[dict] = None      # 崩溃恢复对账证据（不重发）
 
 
@@ -123,6 +127,10 @@ class BatchLinkController:
         self.result = LinkResult(batch_id=batch_id)
         self._cw = CommandWriter(channel.backend, channel.cmd_region, channel.event)
         self._ar = AckReader(channel.ack_region)
+        # GPT五轮 P1-2：worker 侧真实冻结硬门禁（不是只设 result.rejected=True）。
+        # 一旦冻结，本 controller 的所有授权/裁决入口必须 fail-closed 拒绝，禁止后续继续处理。
+        self._worker_frozen = False
+        self._worker_freeze_reason: Optional[str] = None
 
     # ---------------------------------------------------------------- ACK 等待
     def _wait_ack(self, ack_type, timeout_s: float = 8.0,
@@ -296,13 +304,19 @@ class BatchLinkController:
         无法确认请求身份（batch_id 缺失/不匹配）→ 记录异常 + worker 侧冻结，绝不静默等待或自行重试。
         禁止"worker 抛异常但 EA 永久等待"的悬空窗口。
         """
-        req = self.result.auth_request
-        if req is None:
-            raise LinkError("未收到 EA 的 CALL_AUTH_REQUEST，禁止裁决调用权")
-        # 请求身份判定：只有 batch_id 与本批一致，才允许对该请求下发 CMD8（避免误伤其他批次）
-        req_batch = str(req.get("batch_id", "") or "")
-        identifiable = (req_batch == self.batch_id)
+        # GPT五轮 P1-2：worker 冻结硬门禁——冻结后禁止任何后续裁决/授权入口。
+        self._assert_worker_active()
+        identifiable = False
         try:
+            # GPT五轮 P1-1：请求对象全部解析纳入异常域（req is None / 类型 / batch_id / items）。
+            req = self.result.auth_request
+            if req is None:
+                raise LinkError("未收到 EA 的 CALL_AUTH_REQUEST，禁止裁决调用权")
+            if not isinstance(req, dict):
+                raise AckMismatch(f"CALL_AUTH_REQUEST 请求对象类型非法: {type(req).__name__}")
+            # 请求身份判定：只有 batch_id 与本批一致，才允许对该请求下发 CMD8（避免误伤其他批次）
+            req_batch = str(req.get("batch_id", "") or "")
+            identifiable = (req_batch == self.batch_id)
             items = req.get("items")
             if not isinstance(items, list) or not items:
                 raise AckMismatch("CALL_AUTH_REQUEST 缺 items 或 items 为空")
@@ -339,27 +353,52 @@ class BatchLinkController:
             self.handoff.mark_call_attempted_batch(self.result.intents)
             # 事务提交成功即权威，调用权已消耗（整批 0→1 全部生效）。
         except Exception as ex:
-            # GPT四轮 P1-1：任何异常都必须有明确归宿，不允许 EA 永久等待。
+            # GPT五轮 P1-1/P1-2：任何异常都必须有明确归宿，不允许 EA 永久等待、不允许空冻结。
+            self.result.reject_reason = f"{type(ex).__name__}: {ex}"
             if identifiable:
-                # 确认是本批请求：整批未消耗调用权（事务失败会回滚），明确下发 CMD8
+                # 确认是本批请求：整批未消耗调用权（事务失败会回滚），明确下发 CMD8。
+                # _raise_call_auth_rejected 内部处理写入失败（故障状态 + 冻结）。
                 self._raise_call_auth_rejected()
             else:
-                # 无法确认请求身份：不误伤其他批，worker 侧冻结 + 记录，绝不自行重试
-                self.result.rejected = True
-                self.result.reject_reason = f"unidentifiable CALL_AUTH_REQUEST: {type(ex).__name__}: {ex}"
+                # 无法确认请求身份：不误伤其他批，但必须 worker 侧真实冻结 + 记录。
+                self._freeze_worker(
+                    f"unidentifiable CALL_AUTH_REQUEST: {type(ex).__name__}: {ex}")
             raise
         # 事务已提交：调用权全部消耗，只有此刻才允许下发 CALL_AUTHORIZED。
         self.result.two_step_ok = True
 
-    def _raise_call_auth_rejected(self) -> None:
-        """DB 裁决拒绝：下发 CALL_AUTH_REJECTED，EA 不下单。"""
+    # ---------------------------------------------------------------- worker 冻结硬门禁（GPT五轮 P1-2）
+    def _assert_worker_active(self) -> None:
+        """worker 冻结后禁止任何后续裁决/授权入口；防止"只设 result.rejected=True 却继续处理"。"""
+        if self._worker_frozen:
+            raise LinkError(f"worker 已冻结，禁止继续授权: {self._worker_freeze_reason}")
+
+    def _freeze_worker(self, reason: str) -> None:
+        """worker 侧真实冻结：设置不可回退的硬状态，所有授权入口由 _assert_worker_active 拦截。"""
+        self._worker_frozen = True
+        self._worker_freeze_reason = reason
+        self.result.worker_frozen = True
+        self.result.worker_freeze_reason = reason
         self.result.rejected = True
-        self._cw.write(command_type=CMD_CALL_AUTH_REJECTED, batch_id=self.batch_id,
-                       tickets=[], now_ms=self.clock())
+        self.result.reject_reason = reason
+
+    def _raise_call_auth_rejected(self) -> None:
+        """DB 裁决拒绝：下发 CALL_AUTH_REJECTED(8)，EA 不下单。
+        GPT五轮 P1-1：CMD8 写入失败必须留下明确故障状态 + 冻结 worker，绝不静默退出。"""
+        self.result.rejected = True
+        try:
+            self._cw.write(command_type=CMD_CALL_AUTH_REJECTED, batch_id=self.batch_id,
+                           tickets=[], now_ms=self.clock())
+        except Exception as ex:
+            # 写入失败：EA 可能收不到拒绝 → 记录故障状态 + worker 冻结，杜绝后续授权。
+            self.result.cmd_write_failed = True
+            self.result.cmd_write_error = f"{type(ex).__name__}: {ex}"
+            self._freeze_worker(f"CMD8 写入失败: {type(ex).__name__}: {ex}")
 
     # ---------------------------------------------------------------- 阶段 6：下发授权命令 → EA 下单
     def authorize_and_get_result(self, timeout_s: float = 8.0) -> dict:
         """裁决成功后下发 CALL_AUTHORIZED（携带完整绑定字段），EA 逐条核验后才 OrderSendAsync。"""
+        self._assert_worker_active()   # GPT五轮 P1-2：冻结后禁止下发授权
         if not self.result.two_step_ok:
             raise LinkError("调用权未裁决成功，禁止下发 CALL_AUTHORIZED")
         # GPT P0-3：CALL_AUTHORIZED 逐 ticket 携带真实绑定字段（f3_* 新增字段），

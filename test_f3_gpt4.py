@@ -11,8 +11,9 @@ F3 方案 C · GPT 第四轮（公开仓库 main @ bb6f576）最终补充整改�
        → 缺 ticket/重复 ticket/票数不一致明确下发 CMD8，且不重新授权/下单
 
 证据分层：
-  - 文件 WAL 测试直接驱动 SimEA._wal_persist / _wal_validate / _wal_load，与 MQL5 v2.20
-    WalPersistAll / WalValidateFile / WalRestore 同构（完整快照 checksum + tmp 崩溃窗口检测）。
+    - 文件 WAL 测试直接驱动 SimEA._wal_persist / _wal_validate / _wal_load，与 MQL5 v2.30
+    WalPersistAll / WalValidateFile / WalRestore 同构（整数 state + FNV checksum + 严格数字解析 +
+    tmp 崩溃窗口检测）。
   - MQL5 原生 API（MoveFileExW / WalStateValid）以源码断言覆盖。
   - 真机 MQL5 EA 原子替换四场景仍需单独执行（f3_wal_restart_mt5.md），本文件不冒充。
 
@@ -96,8 +97,18 @@ def write_wal(wal, content):
 
 
 def read_wal(wal):
-    with open(wal, "r", encoding="utf-8") as f:
+    with open(wal, "r", encoding="latin-1") as f:
         return f.read()
+
+
+def make_raw_wal(batch_id, state_str, rows):
+    """按 MQL5 v2.30 同构格式手工构造 WAL（整数 state + FNV checksum），供篡改测试使用。
+    rows: [(ticket, ident, cid, lease, gseq, epoch, req, aut), ...]"""
+    code = SimEA.WAL_ST[state_str]
+    body = "".join(f"{batch_id}|{t}|{ident}|{cid}|{lease}|{gseq}|{ep}|{rq}|{au}\n"
+                   for (t, ident, cid, lease, gseq, ep, rq, au) in rows)
+    head = f"WAL2|{batch_id}|{code}|{len(rows)}|{len(rows)}|"
+    return head + SimEA._wal_checksum(head, body) + "\n" + body
 
 
 # ============================================================ 崩溃测试 1/2/3/4
@@ -176,11 +187,10 @@ def test_g4_04_formal_missing_tmp_present():
     """崩溃场景4：正式 WAL 缺失但 TMP 存在 → 不得当作没有批次，整批 UNKNOWN/FROZEN。"""
     with tempfile.TemporaryDirectory() as d:
         wal = os.path.join(d, "wal.csv")
-        snapshot = (
-            "WAL2|g4-missing|GRANTED|1|1|deadbeef00000000\n"
-            "g4-missing|4101|91001|cid-cid-cid-1234|1|1|1|1|0\n"
-        )
-        # 故意让 checksum 无效也无所谓——重点是 tmp 存在即不得当无 WAL
+        # tmp 残留即不得当无 WAL（内容合法也一律 UNKNOWN）；用 v2.30 同构格式构造
+        snapshot = make_raw_wal("g4-missing", "GRANTED", [
+            (4101, 91001, "cid-cid-cid-1234", 1, 1, 1, 1, 0),
+        ])
         write_wal(wal + ".tmp", snapshot)
         assert not os.path.exists(wal)
         ea = SimEA(BatchChannel(MemoryBackend()), wal_path=wal)
@@ -192,13 +202,11 @@ def test_g4_04_formal_missing_tmp_present():
 
 # ============================================================ 头部校验 5/6/7
 def _valid_wal_two_rows():
-    head = "WAL2|g4-head|GRANTED|2|2|"
-    body = (
-        "g4-head|4101|91001|cid-cid-cid-0001|1|1|1|1|0\n"
-        "g4-head|4102|91002|cid-cid-cid-0002|2|2|2|1|0\n"
-    )
-    from f3_link_ea_sim import SimEA as S
-    return head + S._wal_checksum(head, body) + "\n" + body
+    # v2.30 同构：整数 state=1(GRANTED) + FNV checksum
+    return make_raw_wal("g4-head", "GRANTED", [
+        (4101, 91001, "cid-cid-cid-0001", 1, 1, 1, 1, 0),
+        (4102, 91002, "cid-cid-cid-0002", 2, 2, 2, 1, 0),
+    ])
 
 
 def test_g4_05_tamper_state_body_unchanged_rejected():
@@ -207,8 +215,8 @@ def test_g4_05_tamper_state_body_unchanged_rejected():
         wal = os.path.join(d, "wal.csv")
         good = _valid_wal_two_rows()
         lines = good.splitlines()
-        assert lines[0].startswith("WAL2|g4-head|GRANTED|")
-        lines[0] = lines[0].replace("|GRANTED|", "|SUBMITTED|", 1)  # 合法 state 但 checksum 变
+        assert lines[0].startswith("WAL2|g4-head|1|")
+        lines[0] = lines[0].replace("|1|", "|5|", 1)  # 合法整数 state(GRANTED→SUBMITTED) 但 checksum 变
         write_wal(wal, "\n".join(lines) + "\n")
         ea = SimEA(BatchChannel(MemoryBackend()), wal_path=wal)
         assert ea._wal_load("g4-head") is None, "state 篡改（body 不变）也必须被 checksum 拒绝"
@@ -217,8 +225,8 @@ def test_g4_05_tamper_state_body_unchanged_rejected():
 
 @pytest.mark.parametrize("field,old,new", [
     ("batch", "g4-head", "g4-other"),
-    ("expected", "|GRANTED|2|2|", "|GRANTED|3|2|"),
-    ("count", "|GRANTED|2|2|", "|GRANTED|2|3|"),
+    ("expected", "|1|2|2|", "|1|3|2|"),
+    ("count", "|1|2|2|", "|1|2|3|"),
 ])
 def test_g4_06_tamper_batch_expected_count_rejected(field, old, new):
     """校验6：修改 batch_id / expected_count / record_count → 整批拒绝。"""
@@ -242,13 +250,14 @@ def test_g4_07_corrupt_field_or_illegal_state(mode):
         wal = os.path.join(d, "wal.csv")
         lines = _valid_wal_two_rows().splitlines()
         if mode == "illegal_state":
-            lines[0] = lines[0].replace("|GRANTED|", "|BOGUS_STATE|", 1)
+            lines[0] = lines[0].replace("|1|", "|99|", 1)  # 非法整数 state=99
         elif mode == "bad_field":
-            lines[1] = lines[1].replace("|1|1|1|0", "|1|1|7|0", 1)  # req=7 非法
+            lines[1] = lines[1].replace("cid-cid-cid-0001|1|1|1|1|0",
+                                       "cid-cid-cid-0001|1|1|1|7|0", 1)  # req=7 非法
         elif mode == "short_cid":
             lines[1] = lines[1].replace("cid-cid-cid-0001", "x", 1)
         elif mode == "duplicate_ticket":
-            lines[2] = lines[2].replace("4102", "4101", 1)
+            lines[2] = lines[2].replace("|4102|", "|4101|", 1)
         write_wal(wal, "\n".join(lines) + "\n")
         ea = SimEA(BatchChannel(MemoryBackend()), wal_path=wal)
         assert ea._wal_load("g4-head") is None, f"{mode} 必须拒绝"
@@ -336,10 +345,10 @@ def test_g4_09_no_reauthorize_no_orders_on_all_anomalies():
 
 # ============================================================ MQL5 源码铁律
 def test_g4_source_mql5_atomic_replace_and_full_checksum():
-    """MQL5 v2.20 源码铁律：真正原子替换 + 完整快照 checksum + state 白名单。"""
+    """MQL5 v2.30 源码铁律：真正原子替换 + 完整快照 checksum + state 白名单。"""
     src = open(os.path.join(os.path.dirname(__file__), "XCAT_F3_LinkExecutor.mq5"),
                encoding="utf-8").read()
-    assert "#property version   \"2.20\"" in src
+    assert "#property version   \"2.30\"" in src
     assert "bool   MoveFileExW(string lpExisting, string lpNew, uint dwFlags);" in src
     assert "MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH" in src
     assert "FileIsExist(WAL_FILE) && !FileDelete(WAL_FILE)" not in src

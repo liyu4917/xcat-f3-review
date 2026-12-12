@@ -161,27 +161,72 @@ class SimEA:
         self._log(f"临界点发出 CALL_AUTH_REQUEST items={len(items)} (WAL 已先落盘)")
         return True
 
-    # ---- GPT三/四轮：真实文件级 WAL（临时文件+完整快照校验+原子替换）----
-    # 格式与 MQL5 v2.20 同构：
+    # ---- GPT三/四/五轮：真实文件级 WAL（临时文件+完整快照校验+原子替换）----
+    # 格式与 MQL5 v2.30 **逐字节同构**（GPT五轮 P2-1：Python 测试必须真正覆盖 MQL5 解析路径）：
     #   首行 WAL2|batch|state|expected|count|checksum
+    #     state 写入 **整数** 0..5（与 MQL5 WAL_ST_* 一致，不是 "GRANTED" 字符串）；
+    #     checksum = FNV-1a 64 位有符号十进制（与 MQL5 WalChecksum/Fnv1a64 同款原语），
+    #               覆盖完整快照 head+body。
     #   数据 batch|ticket|identifier|cid|lease|grant_seq|epoch|requested|authorized
-    #   checksum = sha256(首行去校验位 + 全部数据行)[:16]，覆盖 batch/state/expected/count。
-    WAL_STATES = {"PREPARED", "GRANTED", "FROZEN", "REJECTED", "UNKNOWN", "SUBMITTED"}
+    #   所有数字字段用严格规范文本解析（拒绝 1x/空/负数/前导零/溢出/非法字符）。
+    # 对外内部 API 仍以字符串 state（"GRANTED" 等）调用，写入前映射为整数；读回映射为字符串，
+    # 这样 simulate_restart 与既有断言不变，但**磁盘格式与 MQL5 完全一致**。
+    WAL_ST = {"PREPARED": 0, "GRANTED": 1, "FROZEN": 2, "REJECTED": 3,
+              "UNKNOWN": 4, "SUBMITTED": 5}
+    WAL_CODE_ST = {v: k for k, v in WAL_ST.items()}
+    WAL_STATES = set(WAL_ST)  # 兼容旧断言
 
     @staticmethod
     def _wal_checksum(head: str, body: str) -> str:
-        import hashlib
-        return hashlib.sha256((head + body).encode("utf-8")).hexdigest()[:16]
+        """与 MQL5 Fnv1a64 逐字节同构：FNV-1a 64 → 有符号 long → 十进制字符串。"""
+        h = 0xCBF29CE484222325
+        for b in (head + body).encode("latin-1"):   # 等价 MQL5 (uchar)StringGetCharacter
+            h ^= b
+            h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+        if h > 0x7FFFFFFFFFFFFFFF:
+            h -= 0x10000000000000000
+        return str(h)
+
+    @staticmethod
+    def _wal_uint(s: str):
+        """严格无符号十进制文本解析（与 MQL5 WalParseUInt 同构）→ int 或 None。"""
+        if not s or len(s) > 20:
+            return None
+        if len(s) > 1 and s[0] == "0":
+            return None
+        for ch in s:
+            if ch < "0" or ch > "9":
+                return None
+        v = int(s)
+        return v if v <= 0xFFFFFFFFFFFFFFFF else None
+
+    @staticmethod
+    def _wal_int(s: str):
+        """严格有符号十进制文本解析（与 MQL5 WalParseInt 同构）→ int 或 None。"""
+        if not s or len(s) > 20:
+            return None
+        neg = s[0] == "-"
+        digits = s[1:] if neg else s
+        if not digits or (len(digits) > 1 and digits[0] == "0"):
+            return None
+        for ch in digits:
+            if ch < "0" or ch > "9":
+                return None
+        v = int(digits)
+        if v > (1 << 63):
+            return None
+        return -v if neg else v
 
     def _wal_persist(self, batch_id: str, state: str):
         """把该批次的逐票身份+状态写入文件 WAL（模拟 MQL5 WalPersistAll 的原子快照）。
-        GPT四轮：checksum 覆盖完整快照；写 tmp→fsync→回读整体校验→os.replace 原子替换。
-        返回 True=落盘成功；False=失败（调用方须 fail-closed）。"""
+        GPT五轮：整数 state + FNV checksum，磁盘格式与 MQL5 逐字节同构。
+        写 tmp→fsync→回读整体校验→os.replace 原子替换；返回 True=落盘成功。"""
         if not self.wal_path:
             return True  # 纯内存模式：视为成功
         import os
-        if state not in self.WAL_STATES:
+        if state not in self.WAL_ST:
             return False
+        code = self.WAL_ST[state]
         keys = sorted([k for k in self.intent_identity if k[0] == batch_id], key=lambda x: x[1])
         rows = []
         for k in keys:
@@ -193,12 +238,12 @@ class SimEA:
                 str(ident["grant_seq"]), str(ident["epoch"]), str(requested), str(authorized),
             ]))
         body = "".join(r + "\n" for r in rows)
-        head = f"WAL2|{batch_id}|{state}|{len(rows)}|{len(rows)}|"
+        head = f"WAL2|{batch_id}|{code}|{len(rows)}|{len(rows)}|"
         checksum = self._wal_checksum(head, body)
         snapshot = head + checksum + "\n" + body
         tmp = self.wal_path + ".tmp"
         try:
-            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            with open(tmp, "w", encoding="latin-1", newline="\n") as f:
                 f.write(snapshot)
                 f.flush()
                 os.fsync(f.fileno())          # 等价于 FileFlush 强制落盘
@@ -211,46 +256,56 @@ class SimEA:
             return False
 
     def _wal_validate(self, path: str, batch_id: str):
-        """校验一个 WAL 文件。返回 (state, rows) 或 None（任意头部/字段异常 → 整批拒绝）。"""
+        """校验一个 WAL 文件（与 MQL5 WalValidateFile 同构）。
+        返回 (state_str, rows) 或 None（任意头部/字段异常 → 整批拒绝）。"""
         import os
         if not os.path.exists(path):
             return None
         try:
-            with open(path, "r", encoding="utf-8") as f:
+            with open(path, "r", encoding="latin-1") as f:
                 lines = f.read().splitlines()
             if not lines:
                 return None
             hf = lines[0].split("|")
             if len(hf) != 6 or hf[0] != "WAL2" or hf[1] != batch_id:
                 return None
-            state = hf[2]
-            if state not in self.WAL_STATES:          # state 白名单
+            # GPT五轮 P1-2：所有数字字段严格解析原始文本
+            code = self._wal_uint(hf[2])
+            expected = self._wal_uint(hf[3]); declared = self._wal_uint(hf[4])
+            checksum = self._wal_int(hf[5])
+            if code is None or code not in self.WAL_CODE_ST:   # state 整数白名单
                 return None
-            expected = int(hf[3]); declared = int(hf[4]); checksum = hf[5]
-            if expected < 0 or declared != expected or len(lines) - 1 != expected:
+            if expected is None or declared is None or expected > 64 or declared != expected:
                 return None
+            if len(lines) - 1 != expected:
+                return None
+            state = self.WAL_CODE_ST[code]
             body = "".join(line + "\n" for line in lines[1:])
-            head = f"WAL2|{hf[1]}|{hf[2]}|{hf[3]}|{hf[4]}|"
-            if self._wal_checksum(head, body) != checksum:   # 覆盖完整快照
+            head = f"WAL2|{hf[1]}|{hf[2]}|{hf[3]}|{hf[4]}|"  # 原始文本重组，不重新格式化
+            if int(self._wal_checksum(head, body)) != checksum:   # 覆盖完整快照
                 return None
             rows = []
             seen = set()
             for line in lines[1:]:
                 fl = line.split("|")
-                if len(fl) != 9 or fl[0] != batch_id:      # 逐票 batch 一致（防混批）
+                if len(fl) != 9 or fl[0] != batch_id:          # 逐票 batch 一致（防混批）
                     return None
-                tk = int(fl[1]); ident = int(fl[2])
-                req = int(fl[7]); aut = int(fl[8])
-                if not fl[3] or len(fl[3]) < 8 or tk == 0 or ident == 0:
+                tk = self._wal_uint(fl[1]); ident = self._wal_uint(fl[2])
+                lease = self._wal_uint(fl[4]); gseq = self._wal_uint(fl[5])
+                epoch = self._wal_uint(fl[6]); req = self._wal_uint(fl[7]); aut = self._wal_uint(fl[8])
+                if None in (tk, ident, lease, gseq, epoch, req, aut):
+                    return None
+                cid = fl[3]
+                if not cid or len(cid) < 8 or tk == 0 or ident == 0:
                     return None
                 if req not in (0, 1) or aut not in (0, 1):
                     return None
-                if tk in seen:                             # 数值判重
+                if tk in seen:                                 # 数值判重
                     return None
                 seen.add(tk)
                 rows.append({
-                    "ticket": tk, "identifier": ident, "cid": fl[3],
-                    "lease": int(fl[4]), "grant_seq": int(fl[5]), "epoch": int(fl[6]),
+                    "ticket": tk, "identifier": ident, "cid": cid,
+                    "lease": lease, "grant_seq": gseq, "epoch": epoch,
                     "requested": req == 1, "authorized": aut == 1,
                 })
             return (state, rows)

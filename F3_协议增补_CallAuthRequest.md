@@ -321,3 +321,48 @@ P1-3 事务口径源码断言 / P1-4+P1-5 源码断言 / 30 票文件 WAL 完整
 state 篡改而 body 不变 / batch/expected/count 篡改 / 字段损坏与非法 state / Worker 三类畸形请求 CMD8 送达 /
 所有异常零重新授权零下单 / MQL5 v2.20 原子替换与完整校验源码铁律。
 真机 MQL5 原子替换四场景仍需单独执行（`f3_wal_restart_mt5.md` v2.20 更新），**SimEA 不代替真机**。
+
+---
+
+## 11. 第五轮增补（GPT 复核 c1e64e0，EA v2.30）
+
+### 11.1 P1-1 Worker 异常入口全覆盖 + CMD8 写失败闭环
+
+- `authorize_on_request()` 中 `req is None`、请求对象类型、`batch_id` 提取、身份识别（identifiable）、
+  `items` 取值**全部在统一 try 异常域内**；请求非 dict、缺 batch_id、items 类型错/空、缺/重 ticket、
+  逐票字段不符、DB 事务失败均有明确归宿，不允许"抛异常但 EA 永久等待"。
+- 可确认本批（batch_id 匹配）→ 明确下发 `CMD 8 CALL_AUTH_REJECTED`。
+- `CMD8` 的 `_cw.write()` 纳入异常捕获：写入失败设置 `cmd_write_failed`/`cmd_write_error`
+  并触发 worker 冻结，不静默退出。
+
+### 11.2 P1-2 worker 侧真实冻结硬门禁
+
+- 冻结不再只是 `result.rejected=True`：新增 controller 级 `_worker_frozen` 硬状态 +
+  `LinkResult.worker_frozen`/`worker_freeze_reason` 对外可观测字段。
+- `_assert_worker_active()` 在 `authorize_on_request()` 与 `authorize_and_get_result()` 授权入口首行调用；
+  冻结后任何继续裁决/下发授权一律 fail-closed（抛 `LinkError`），禁止后续继续处理。
+- 无法确认请求身份的异常调用 `_freeze_worker()` 落实上述真实冻结。
+
+### 11.3 P1-3 MQL5 WAL 数字字段严格解析
+
+- 新增 `WalParseUInt`（逐字节 `0..9`、拒空/前导零/溢出）、`WalParseInt`（checksum 可负、模 2^64 覆盖 long min）、
+  `WalParseSmall`（小范围整数拒超范围）；`WalValidateFile` 全部数字字段改用严格解析，
+  不再用 `StringToInteger("1x")==1` 的宽松转换。
+- WAL checksum 头部用**原始字段文本** `hf[1..4]` 重组，非规范字段不可被重新格式化"洗白"后通过。
+- 任一数字字段异常 → WAL 校验失败 → `WalRestore()` 整批 UNKNOWN/FROZEN，禁止恢复 GRANTED。
+
+### 11.4 P2-1 SimEA 与 MQL5 WAL 格式同构
+
+- SimEA 磁盘 WAL 改为整数 state（PREPARED=0/GRANTED=1/FROZEN=2/REJECTED=3/UNKNOWN=4/SUBMITTED=5）
+  + FNV-1a 64 位 checksum（十进制，可为负）+ latin-1 单字节编码 + 严格数字解析，
+  与 MQL5 v2.30 `WalPersistAll`/`WalValidateFile` 逐字节同构。
+- 目的：让 SimEA 文件测试真正映射 MQL5 解析/恢复行为，减少"Python 通过但 MQL5 不通过"的格式差异。
+  但 **SimEA 仍不能代替真机 MQL5 实测**。
+
+### 11.5 第五轮验收映射（32 pytest + 97 静态）
+
+见 `test_f3_gpt5.py`：8 种 Worker 异常入口（CMD8/真实冻结、零 CMD7、零重授权、零下单）/
+冻结硬门禁重复调用全拒 / CMD8 写失败故障状态 / 17 种 WAL 畸形数字字段 /
+合法规范字段仍接受 / SimEA 整数 state+FNV checksum 同构实测 + FNV 参考实现比对。
+MQL5 严格解析以 `f3_link_ea_check.py` L 组源码断言覆盖。
+真机 MT5 WAL 八场景 A~H、Live 实单仍 **未执行**（见 `f3_wal_restart_mt5.md`、`F3_第五轮整改报告.md`）。

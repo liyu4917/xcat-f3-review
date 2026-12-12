@@ -28,7 +28,7 @@
 //|    - 默认 InpMagic=47119999（测试仓），生产 magic 需人工显式改。    |
 //+------------------------------------------------------------------+
 #property copyright "XCAT-Cross"
-#property version   "2.20"
+#property version   "2.30"
 #property strict
 
 input int     InpMagic     = 47119999;   // 只平该 magic 的仓位（测试=47119999）
@@ -349,6 +349,59 @@ bool WalStateValid(int st) {
           st == WAL_ST_REJECTED || st == WAL_ST_UNKNOWN || st == WAL_ST_SUBMITTED);
 }
 
+// GPT五轮 P1-2：严格无符号十进制文本解析——逐字节校验，拒绝空串/非数字/前导符号/
+// 前导零（非规范）/溢出。StringToInteger("1x")==1 的宽松行为不再被信任。
+bool WalParseUInt(string s, ulong &out) {
+   int n = StringLen(s);
+   if(n <= 0 || n > 20) return(false);                                  // ulong 最多20位
+   if(n > 1 && StringGetCharacter(s, 0) == (ushort)'0') return(false);  // 前导零非规范
+   ulong v = 0;
+   ulong UMAX = (ulong)-1;
+   for(int i = 0; i < n; i++) {
+      ushort c = StringGetCharacter(s, i);
+      if(c < (ushort)'0' || c > (ushort)'9') return(false);             // 仅允许 '0'..'9'
+      ulong d = (ulong)(c - (ushort)'0');
+      if(v > (UMAX - d) / 10) return(false);                            // 溢出拒绝
+      v = v * 10 + d;
+   }
+   out = v;
+   return(true);
+}
+
+// GPT五轮 P1-2：严格有符号十进制文本解析（checksum 可能为负）。仅允许单个可选前导 '-'。
+// 用模 2^64 位解释 -v，天然覆盖 long 最小值，不需要 LONG_MIN 常量。
+bool WalParseInt(string s, long &out) {
+   int n = StringLen(s);
+   if(n <= 0 || n > 20) return(false);
+   int start = 0;
+   bool neg = false;
+   if(StringGetCharacter(s, 0) == (ushort)'-') { neg = true; start = 1; }
+   if(start >= n) return(false);                                        // 仅 '-'
+   if(n - start > 1 && StringGetCharacter(s, start) == (ushort)'0') return(false);
+   ulong v = 0;
+   ulong LMAX = 0x7FFFFFFFFFFFFFFF;
+   ulong cap = neg ? (LMAX + 1) : LMAX;                                 // 负数允许 |long min|
+   for(int i = start; i < n; i++) {
+      ushort c = StringGetCharacter(s, i);
+      if(c < (ushort)'0' || c > (ushort)'9') return(false);
+      ulong d = (ulong)(c - (ushort)'0');
+      if(v > (cap - d) / 10) return(false);
+      v = v * 10 + d;
+   }
+   if(neg) out = (long)((ulong)0 - v);
+   else    out = (long)v;
+   return(true);
+}
+
+// GPT五轮 P1-2：严格解析小范围无符号整数（state/expected/count/requested/authorized）。
+bool WalParseSmall(string s, int maxVal, int &out) {
+   ulong v;
+   if(!WalParseUInt(s, v)) return(false);
+   if(v > (ulong)maxVal) return(false);
+   out = (int)v;
+   return(true);
+}
+
 // GPT四轮 P0-2：checksum 覆盖"完整快照"——首行除 checksum 自身外全部字段 + 全部逐票数据行。
 // head = "WAL2|batch|state|expected|count|"（含结尾分隔符，确保字段边界可辨）
 string WalHeadForChecksum(string batch, int state, int expected, int count) {
@@ -438,13 +491,16 @@ bool WalValidateFile(string fname, bool loadIntoMemory) {
    if(hc != 6 || hf[0] != "WAL2") { FileClose(fh); return(false); }
    // 首行 batch 必须是合法长度（UUID 36；防御被清空或截短）
    if(StringLen(hf[1]) < 8) { FileClose(fh); return(false); }
-   int st = (int)StringToInteger(hf[2]);
-   int expected = (int)StringToInteger(hf[3]);
-   int declared = (int)StringToInteger(hf[4]);
-   long chk = (long)StringToInteger(hf[5]);
+   // GPT五轮 P1-2：所有数字字段严格解析原始文本（拒绝 1x/空/负数/溢出/非法字符）。
+   int st = 0, expected = 0, declared = 0;
+   long chk = 0;
+   if(!WalParseSmall(hf[2], WAL_ST_SUBMITTED, st) ||
+      !WalParseSmall(hf[3], MAX_BATCH_TICKETS, expected) ||
+      !WalParseSmall(hf[4], MAX_BATCH_TICKETS, declared) ||
+      !WalParseInt(hf[5], chk)) { FileClose(fh); return(false); }
    // GPT四轮 P0-2：state 必须是已定义集合；batch/expected/count 统一校验
    if(!WalStateValid(st)) { FileClose(fh); return(false); }
-   if(expected < 0 || expected > MAX_BATCH_TICKETS || declared != expected || declared != expected) { FileClose(fh); return(false); }
+   if(expected < 0 || declared != expected) { FileClose(fh); return(false); }
 
    string body = "";
    ulong tids[];                 // GPT四轮：按数值判重（"01"/"1" 不能绕过）
@@ -459,11 +515,13 @@ bool WalValidateFile(string fname, bool loadIntoMemory) {
       // 逐票 batch 必须与首行一致（防止混批）
       if(f[0] != hf[1]) { FileClose(fh); return(false); }
       string cid = f[3];
-      ulong tk = (ulong)StringToInteger(f[1]);
-      ulong ident = (ulong)StringToInteger(f[2]);
+      ulong tk = 0, ident = 0, lease = 0, gseq = 0, epoch = 0;
+      int req = 0, aut = 0;
+      // GPT五轮 P1-2：逐票 ticket/identifier/lease/grant_seq/epoch/requested/authorized 全部严格解析。
+      if(!WalParseUInt(f[1], tk) || !WalParseUInt(f[2], ident) ||
+         !WalParseUInt(f[4], lease) || !WalParseUInt(f[5], gseq) || !WalParseUInt(f[6], epoch) ||
+         !WalParseSmall(f[7], 1, req) || !WalParseSmall(f[8], 1, aut)) { FileClose(fh); return(false); }
       // 字段非法：cid 太短 / ticket=0 / identifier=0 / requested/authorized 非 0/1
-      int req = (int)StringToInteger(f[7]);
-      int aut = (int)StringToInteger(f[8]);
       if(StringLen(cid) < 8 || tk == 0 || ident == 0 ||
          (req != 0 && req != 1) || (aut != 0 && aut != 1)) { FileClose(fh); return(false); }
       // 重复 ticket（数值判重）
@@ -482,9 +540,9 @@ bool WalValidateFile(string fname, bool loadIntoMemory) {
          g_intentTickets[n]      = tk;
          g_intentIdentifiers[n]  = ident;
          g_intentIds[n]          = cid;
-         g_intentLeases[n]       = (ulong)StringToInteger(f[4]);
-         g_intentGrantSeqs[n]    = (ulong)StringToInteger(f[5]);
-         g_intentEpochs[n]       = (ulong)StringToInteger(f[6]);
+         g_intentLeases[n]       = lease;
+         g_intentGrantSeqs[n]    = gseq;
+         g_intentEpochs[n]       = epoch;
          g_intentRequested[n]    = (req == 1);
          g_intentAuthorized[n]   = (aut == 1);
       }
@@ -492,8 +550,10 @@ bool WalValidateFile(string fname, bool loadIntoMemory) {
    }
    FileClose(fh);
    if(n != expected) return(false);            // 缺行/多行：batch_id/expected/count 统一校验
-   // GPT四轮 P0-2：checksum 覆盖完整快照（首行 batch/state/expected/count + 全部逐票行）
-   string head = WalHeadForChecksum(hf[1], st, expected, declared);
+   // GPT五轮 P1-2：checksum 必须与实际接受的"原始规范字段文本"一致——
+   // 用原始 hf[1..4] 重组头部文本（这些字段已通过严格解析被证明是规范数字文本），
+   // 而非用转换后的数值重新格式化；任何 1x/空/前导零/溢出都已在上面被拒，不能"洗白"后通过。
+   string head = "WAL2|" + hf[1] + "|" + hf[2] + "|" + hf[3] + "|" + hf[4] + "|";
    if(WalChecksum(head + body) != chk) return(false);
    if(loadIntoMemory) {
       g_walBatchId = hf[1];

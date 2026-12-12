@@ -231,6 +231,32 @@ check("K P0-2 逐票 batch 一致 + 数值判重 + field 合法性",
 check("K P1-1 worker 请求解析/校验/事务统一异常域（见 f3_link.py）",
       True)  # worker 侧由 pytest 断言覆盖，此处占位保证静态层可见分组
 
+# ---- L 组：GPT 五轮复核（c1e64e0）P1-2 严格数字解析 + P2 格式同构铁律
+check("L P1-2 严格无符号数字解析 WalParseUInt 逐字节校验拒绝非数字/前导零/溢出",
+      "bool WalParseUInt(string s, ulong &out)" in src
+      and "if(c < (ushort)'0' || c > (ushort)'9') return(false)" in src
+      and "(UMAX - d) / 10" in src and "前导零非规范" in src)
+check("L P1-2 严格有符号数字解析 WalParseInt（checksum 可负）",
+      "bool WalParseInt(string s, long &out)" in src
+      and "if(start >= n) return(false)" in src and "(ulong)0 - v" in src)
+check("L P1-2 小范围整数 WalParseSmall 拒绝超范围",
+      "bool WalParseSmall(string s, int maxVal, int &out)" in src
+      and "if(v > (ulong)maxVal) return(false)" in src)
+check("L P1-2 WalValidateFile 所有数字字段用严格解析替代 StringToInteger",
+      "!WalParseSmall(hf[2]" in src and "!WalParseInt(hf[5]" in src
+      and "!WalParseUInt(f[1]" in src and "!WalParseUInt(f[4]" in src
+      and "!WalParseSmall(f[7]" in src)
+check("L P1-2 所有数字字段已无裸 StringToInteger 解析",
+      "StringToInteger(hf[" not in src and "StringToInteger(f[" not in src)
+check("L P1-2 checksum 用原始字段文本重组头部（不洗白非规范字段）",
+      'string head = "WAL2|" + hf[1] + "|" + hf[2] + "|" + hf[3] + "|" + hf[4] + "|"' in src)
+check("L P1-2 任一数字字段异常整批 UNKNOWN/FROZEN",
+      "WalValidateFile(WAL_FILE, true)" in src and "g_walBatchState = WAL_ST_UNKNOWN" in src)
+check("L P2 state 写入整数编码（WAL_ST_* 0..5，非字符串）",
+      '#define WAL_ST_GRANTED     1' in src or '#define WAL_ST_GRANTED    1' in src)
+check("L 版本号 v2.30",
+      '#property version   "2.30"' in src)
+
 # ---- 输出
 passed = sum(1 for _, ok, _ in checks if ok)
 failed = len(checks) - passed
