@@ -1,0 +1,63 @@
+================================================================
+F3 PG 集成测试 P1 收尾复核 · 完整测试原始输出
+生成时间: 2026-12-14 11:46:45 +0800
+Python: Python 3.13.14
+范围: 仅 test_f3_pg_integration.py 增加两条运行时不变量断言；其他模块冻结
+================================================================
+
+############ 1) test_f3_pg_integration.py（纯逻辑自检 + 无 DSN 时 SKIP）############
+=== 0a. 库名守卫纯逻辑自检（不依赖 PG）===
+  PASS 库名守卫：生产库 xcat_new 拒绝
+  PASS 库名守卫：生产库 xcat 拒绝
+  PASS 库名守卫：postgres 系统库拒绝
+  PASS 库名守卫：白名单内 xcat_f3_test 放行
+  PASS 库名守卫：未登记库拒绝（默认最小权限）
+  PASS 库名守卫：即使生产库被误加白名单仍拒绝
+  PASS 库名守卫：自定义测试库经白名单追加后放行
+=== 0b. 实例端点守卫纯逻辑自检（不依赖 PG）===
+  PASS 实例守卫：未声明端点拒绝
+  PASS 实例守卫：声明生产端点拒绝
+  PASS 实例守卫：声明生产库机端点拒绝
+  PASS 实例守卫：实际端点与声明不符拒绝
+  PASS 实例守卫：合法独立测试实例放行
+=== 0c. 静态确认：测试不修改共享 owner（不依赖 PG，AST 精确）===
+  PASS execute() 语句均无对共享 owner 的 ALTER ROLE/GRANT
+  PASS 存在专属临时 owner 前缀 f3_pg_owner_
+  PASS 交付脚本执行前把共享 owner 替换为临时 owner
+=== 0d. 静态确认：共享 owner 前后不变量 + 清理验证（不依赖 PG）===
+  PASS 存在共享 owner 快照函数 _shared_owner_snapshot
+  PASS 测试前采集共享 owner 快照 owner_snapshot_before
+  PASS 测试后断言共享 owner 前后完全不变
+  PASS 清理后验证临时 schema/角色已删除（_temp_objects_gone）
+SKIP: 未提供 F3_PG_TEST_DSN；本机无 PostgreSQL 实例，未进行实测。
+This is NOT a pass. 部署前必须在【独立测试实例】实跑本脚本并留存原始输出。
+
+############ 2) 其余冻结模块回归（确认未碰坏）############
+----- test_f3_signing.py -----
+  PASS 审计表可建表且字段完整/无 token
+
+=== RESULT: 37 passed, 0 failed ===
+----- test_f3_credential_api.py -----
+  PASS KID 配置写入被路由读取
+
+=== RESULT: 21 passed, 0 failed ===
+----- test_f3_keygen.py -----
+  PASS POSIX 分支不因缺 Windows 账号报错
+
+=== RESULT: 38 passed, 0 failed ===
+----- test_f3_migration.py -----
+  PASS guard 自检确认触发器就位
+
+=== RESULT: 18 passed, 0 failed ===
+
+############ 3) 静态确认：无任何对共享 f3_audit_owner 的 ALTER/GRANT 执行语句 ############
+--- ALTER ROLE 全部出现位置（应只有 temp_owner + 注释/断言）---
+96:    PostgreSQL 的 ROLE 是实例级对象。若测试意外对共享 owner 执行了 ALTER ROLE
+170:    # 确认没有任何数据库执行语句把共享 owner 拼进 ALTER ROLE / GRANT。
+179:            if ("ALTER ROLE" in stmt or "GRANT " in stmt) and SHARED_OWNER in stmt:
+181:    ok("execute() 语句均无对共享 owner 的 ALTER ROLE/GRANT", not danger)
+385:                cur.execute(f"ALTER ROLE {temp_owner} LOGIN")   # 仅改自己的临时角色
+395:                cur.execute(f"ALTER ROLE {temp_owner} NOLOGIN")  # 恢复自己的临时角色
+413:                cur.execute(f"ALTER ROLE {temp_owner} NOLOGIN")
+--- GRANT 含 owner 的执行语句（应只有 temp_owner）---
+402:                cur.execute(f"GRANT {temp_owner} TO {bad_role}")  # 仅授权自己的临时 owner

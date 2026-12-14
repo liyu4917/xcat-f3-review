@@ -15,6 +15,10 @@
      专属临时 owner（f3_pg_owner_<suffix>），所有 fail-closed 场景都作用在
      临时角色上，测试结束只 DROP 自己创建的角色与 schema。
   3. 部署文档明确：生产数据库所在实例禁止运行本集成测试。
+  4. 【GPT 最终复核 P1：共享 owner 前后不变量】任何 DDL 之前采集
+     f3_audit_owner 的 rolcanlogin + 全部成员关系快照；清理后再次采集并断言
+     完全一致（证明测试全程未触碰实例级共享角色）。同时验证本次自建的
+     schema 与临时角色确已全部删除。
 
 用法（仅对独立测试实例 + 专用测试库执行，严禁指向生产实例/生产库）：
     F3_PG_TEST_DSN="postgresql://user:pass@<TEST_HOST>:<TEST_PORT>/xcat_f3_test" \
@@ -86,6 +90,50 @@ def _endpoint_verdict(declared: str, actual: str, prod: set[str]) -> tuple[bool,
     return True, "OK"
 
 
+def _shared_owner_snapshot(cur) -> tuple:
+    """采集共享 f3_audit_owner 的 (rolcanlogin, 成员关系集合) 快照（只读）。
+
+    PostgreSQL 的 ROLE 是实例级对象。若测试意外对共享 owner 执行了 ALTER ROLE
+    或 GRANT，前后两次快照就会不同。本函数只读 pg_roles / pg_auth_members，
+    绝不修改任何角色；在测试实例上共享 owner 通常不存在，快照退化为 (None, ())，
+    前后同样必须一致。
+    """
+    cur.execute("SELECT rolcanlogin FROM pg_roles WHERE rolname = %s", (SHARED_OWNER,))
+    row = cur.fetchone()
+    login = None if row is None else bool(row[0])
+    # 只用 roleid/member/admin_option 三列（各 PG 版本通用；inherit_option 是
+    # PG16 才加入，避免老版本目标机因列不存在而报错）。
+    cur.execute(
+        "SELECT m.roleid::text, m.member::text, m.admin_option "
+        "FROM pg_auth_members m "
+        "JOIN pg_roles r1 ON r1.oid = m.roleid "
+        "JOIN pg_roles r2 ON r2.oid = m.member "
+        "WHERE r1.rolname = %s OR r2.rolname = %s "
+        "ORDER BY 1, 2, 3",
+        (SHARED_OWNER, SHARED_OWNER),
+    )
+    members = tuple((a, b, bool(c)) for a, b, c in cur.fetchall())
+    return (login, members)
+
+
+def _temp_objects_gone(cur, schema: str, roles: tuple) -> tuple[bool, dict]:
+    """验证本次测试自建的 schema / 临时角色已全部删除（只读）。
+
+    返回 (schema 是否已删除, {角色名: 是否已删除})。只查询本次测试自己
+    创建的临时对象名，绝不触碰共享 f3_audit_owner。
+    """
+    cur.execute(
+        "SELECT 1 FROM information_schema.schemata WHERE schema_name = %s",
+        (schema,),
+    )
+    schema_gone = cur.fetchone() is None
+    roles_gone = {}
+    for role in roles:
+        cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,))
+        roles_gone[role] = cur.fetchone() is None
+    return schema_gone, roles_gone
+
+
 def check_guards() -> None:
     """纯逻辑自检（不依赖 PG）：证明库名守卫 + 实例端点守卫的判断本身正确。
 
@@ -134,6 +182,17 @@ def check_guards() -> None:
     ok("存在专属临时 owner 前缀 f3_pg_owner_", "f3_pg_owner_" in src)
     ok("交付脚本执行前把共享 owner 替换为临时 owner",
        "rendered.replace(SHARED_OWNER, temp_owner)" in src)
+
+    print("=== 0d. 静态确认：共享 owner 前后不变量 + 清理验证（不依赖 PG）===")
+    ok("存在共享 owner 快照函数 _shared_owner_snapshot",
+       "def _shared_owner_snapshot" in src)
+    ok("测试前采集共享 owner 快照 owner_snapshot_before",
+       "owner_snapshot_before = _shared_owner_snapshot(cur)" in src)
+    ok("测试后断言共享 owner 前后完全不变",
+       "owner_snapshot_after == owner_snapshot_before" in src)
+    ok("清理后验证临时 schema/角色已删除（_temp_objects_gone）",
+       "def _temp_objects_gone" in src and "schema_gone" in src
+       and "roles_gone" in src)
 
 
 DDL_TABLE = """
@@ -191,6 +250,7 @@ def main() -> int:
     bad_role = f"f3_pg_bad_{suffix}"
     conn = None
     app_conn = None
+    owner_snapshot_before = None
     try:
         conn = psycopg2.connect(dsn)
         conn.autocommit = False
@@ -217,6 +277,12 @@ def main() -> int:
             conn.rollback(); conn.close(); conn = None
             return 1
         ok("实例端点与声明一致且非生产实例（双层隔离）", True)
+
+        # 【GPT 最终复核 P1】在任何 DDL / 角色操作之前采集共享 owner 快照。
+        # 测试结束清理后再次采集并断言完全一致，证明全程未触碰实例级共享角色。
+        with conn.cursor() as cur:
+            owner_snapshot_before = _shared_owner_snapshot(cur)
+        ok("已采集共享 owner 测试前快照（rolcanlogin + 成员关系）", True)
 
         with conn.cursor() as cur:
             cur.execute(f"CREATE SCHEMA {schema}")
@@ -441,9 +507,31 @@ def main() -> int:
                     for role in (bad_role, app_role, temp_owner):
                         cur.execute(f"DROP ROLE IF EXISTS {role}")
                 conn.commit()
-                conn.close()
         except Exception as exc:  # noqa: BLE001
             print("  WARN cleanup:", repr(exc))
+
+        # 【GPT 最终复核 P1】清理后复核两条不变量（只在连库且已采集前快照时执行）：
+        #  (1) 本次自建 schema / 临时角色确已全部删除；
+        #  (2) 共享 f3_audit_owner 的 rolcanlogin + 成员关系测试前后完全不变。
+        if conn and owner_snapshot_before is not None:
+            try:
+                with conn.cursor() as cur:
+                    schema_gone, roles_gone = _temp_objects_gone(
+                        cur, schema, (bad_role, app_role, temp_owner))
+                    owner_snapshot_after = _shared_owner_snapshot(cur)
+                ok("清理后：本次测试 schema 已删除", schema_gone)
+                ok("清理后：bad/app/temp 三个临时角色已全部删除",
+                   all(roles_gone.values()))
+                ok("共享 f3_audit_owner 的 rolcanlogin + 成员关系测试前后完全不变",
+                   owner_snapshot_after == owner_snapshot_before)
+            except Exception as exc:  # noqa: BLE001
+                FAIL += 1
+                print("  FAIL 收尾不变量复核异常:", repr(exc))
+        try:
+            if conn:
+                conn.close()
+        except Exception:  # noqa: BLE001
+            pass
 
     print(f"\n=== RESULT: {PASS} passed, {FAIL} failed, SKIP={SKIP} ===")
     return 1 if FAIL else 0
