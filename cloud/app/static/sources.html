@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>信号广场 · XCAT</title>
+<link rel="stylesheet" href="/static/site.css?v=8">
+</head>
+<body data-nav="sources">
+<div class="app">
+  <div id="topbar"></div>
+  <div id="desktopnav"></div>
+
+  <div class="wrap">
+    <div class="sec-h"><h2>信号广场</h2><span class="muted" style="font-size:12px">主账号 · 信号源</span></div>
+    <div class="searchbar"><span style="color:var(--dim)">🔍</span><input id="q" placeholder="搜索信号源账号 / 策略"></div>
+    <div class="filters" id="filters">
+      <span class="f on" data-f="all">综合推荐</span>
+      <span class="f" data-f="low">回撤最低</span>
+      <span class="f" data-f="sub">已订阅</span>
+    </div>
+    <div id="list"><div class="empty">加载中…</div></div>
+  </div>
+
+  <div id="tabbar"></div>
+</div>
+<script src="/static/site.js?v=8"></script>
+<script>
+function spark(up){
+  const pts = up ? '0,22 12,18 24,19 36,12 48,14 60,7 72,9 84,3'
+                 : '0,4 12,9 24,7 36,14 48,11 60,18 72,16 84,22';
+  const c = up ? '#12c47d' : '#ff4d4f';
+  return '<svg class="spark" viewBox="0 0 84 26"><polyline points="'+pts+'" fill="none" stroke="'+c+'" stroke-width="2"/></svg>';
+}
+function card(s){
+  const up = (s.total_return_pct||0) >= 0;
+  const ret = (up?'+':'') + XCAT.money(s.total_return_pct) + '%';
+  let status = '<span class="badge-sub">订阅</span>';
+  if(s.free) status = '<span class="badge-free">免费</span>';
+  if(s.subscribed) status = '<span class="badge-vip">已订阅</span>';
+  const perf = s.visibility_public
+    ? '<span class="perf '+(up?'c-up':'c-down')+'">'+ret+'</span>'
+    : '<span class="perf muted">收益解锁</span>';
+  return '<div class="list-card">'+
+    '<div class="row1"><div class="avatar">'+XCAT.esc((s.name||s.source_key||'?').slice(0,1))+'</div>'+
+    '<div class="title"><h3>'+XCAT.esc(s.name||s.source_key)+' '+status+'</h3>'+
+    '<p>'+XCAT.esc(s.strategy||'主账号信号源')+' · '+XCAT.esc(s.source_key)+'</p></div>'+
+    spark(up)+'</div>'+
+    '<div>'+(s.tags||[]).map(t=>'<span class="tag">'+XCAT.esc(t)+'</span>').join('')+'</div>'+
+    '<div class="foot"><div class="foot-perf">'+perf+'<div class="kv">最大回撤 '+
+      (s.visibility_public?XCAT.esc(s.max_dd||'—'):'—')+' · 胜率 '+(s.visibility_public?XCAT.esc(s.win_rate||'—'):'—')+'</div></div>'+
+    '<div class="foot-actions">'+
+      '<a class="btn btn-ghost btn-sm" href="/signal/'+encodeURIComponent(s.source_key)+'">详情</a>'+
+      '<a class="btn btn-primary btn-sm" href="/subscribe?source='+encodeURIComponent(s.source_key)+'">'+(s.subscribed?'续订':'订阅')+'</a>'+
+    '</div></div></div>';
+}
+async function load(){
+  const q = document.getElementById('q').value.trim();
+  const r = await XCAT.api('/api/sources');
+  const box = document.getElementById('list');
+  if(!r.ok){ box.innerHTML = '<div class="empty">加载失败，请稍后重试</div>'; return; }
+  let list = r.data || [];
+  if(q) list = list.filter(s => (s.source_key+' '+(s.name||'')+' '+(s.strategy||'')).toLowerCase().includes(q.toLowerCase()));
+  if(!list.length){ box.innerHTML = '<div class="empty"><div class="ic">📈</div>暂无信号源</div>'; return; }
+  box.innerHTML = list.map(card).join('');
+}
+document.getElementById('q').addEventListener('input', load);
+document.getElementById('filters').addEventListener('click', e=>{
+  if(!e.target.classList.contains('f')) return;
+  document.querySelectorAll('#filters .f').forEach(x=>x.classList.remove('on'));
+  e.target.classList.add('on');
+});
+load();
+</script>
+</body>
+</html>

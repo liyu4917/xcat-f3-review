@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>软件下载 · XCAT</title>
+<link rel="stylesheet" href="/static/site.css?v=8">
+<style>
+  .dl-head{padding:16px 16px 4px}
+  .dl-head h2{font-size:18px;font-weight:700;display:flex;align-items:center;gap:9px}
+  .dl-head h2 img{width:30px;height:30px;border-radius:7px}
+  .dl-head p{color:var(--sub);font-size:12px;margin-top:8px;line-height:1.7}
+  .dl-sec{font-size:13px;font-weight:700;color:var(--brand);margin:18px 16px 10px;display:flex;align-items:center;gap:7px}
+  .dl-sec::before{content:"";width:3px;height:14px;background:var(--brand);border-radius:2px}
+  .sw{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:16px;margin:0 16px 12px}
+  .sw-top{display:flex;align-items:center;gap:12px}
+  .sw-ic{width:44px;height:44px;border-radius:11px;flex:0 0 auto;display:flex;align-items:center;justify-content:center;
+    background:linear-gradient(135deg,#16264a,#0f1c36);border:1px solid var(--border);font-size:20px}
+  .sw-name{font-size:15px;font-weight:700;line-height:1.3}
+  .sw-meta{font-size:11px;color:var(--dim);margin-top:4px}
+  .sw-tags{display:flex;gap:6px;margin:10px 0 4px;flex-wrap:wrap}
+  .sw-tags span{font-size:11px;padding:3px 9px;border-radius:10px;border:1px solid var(--border);color:var(--sub)}
+  .sw-tags .who{color:var(--brand);border-color:rgba(0,212,255,.35);background:rgba(0,212,255,.08)}
+  .sw-desc{font-size:12px;color:var(--sub);line-height:1.8;margin-top:8px}
+  .sw-desc b{color:var(--txt);font-weight:600}
+  .sw-steps{margin:10px 0 0;padding-left:18px;font-size:12px;color:var(--sub);line-height:1.9}
+  .sw-steps li{margin:2px 0}
+  .sw-btn{margin-top:14px}
+  .sw-btn a{width:100%}
+  .note{background:rgba(245,185,66,.08);border:1px solid rgba(245,185,66,.3);border-radius:12px;
+    padding:12px 14px;margin:0 16px 12px;font-size:12px;color:var(--sub);line-height:1.8}
+  .note b{color:var(--gold)}
+</style>
+</head>
+<body data-nav="me">
+<div class="app">
+  <div id="topbar"></div>
+  <div id="desktopnav"></div>
+  <div class="wrap">
+    <div class="dl-head">
+      <h2><img src="/static/xcat_logo.png?v=8" alt="XCAT">软件下载中心</h2>
+      <p>跟单所需的全部软件都在这里。请按你的角色下载安装：<b style="color:var(--txt)">普通用户</b>只需装「本地端」，<b style="color:var(--txt)">信号源提供者</b>需额外安装「发射端」并在 VPS 部署「Relay 端」。</p>
+    </div>
+
+    <div class="note">
+      <b>安装前须知</b>：所有安装包请在 Windows 10/11 64 位系统运行；安装时如弹出安全提示，选择「仍要运行」。首次使用请先注册会员并在「订阅套餐」完成订阅，否则无法连接信号。
+    </div>
+
+    <div class="dl-sec">信号源提供者 / 主账号</div>
+    <div id="listSource"></div>
+
+    <div class="dl-sec">所有跟单用户</div>
+    <div id="listUser"></div>
+
+    <div class="dl-sec">VPS 部署（信号源提供者）</div>
+    <div id="listVps"></div>
+
+    <div class="card" style="margin:16px">
+      <div style="font-weight:700;margin-bottom:8px">需要帮助？</div>
+      <div class="muted" style="font-size:12px;line-height:1.8">
+        安装或配置遇到问题，可到 <a href="/help" style="color:var(--brand)">帮助中心</a> 查看常见问题，或联系在线客服（QQ：158324917，09:00–22:00）。
+      </div>
+    </div>
+  </div>
+  <div id="tabbar"></div>
+</div>
+<script src="/static/site.js?v=8"></script>
+<script>
+// 下载链接集中配置：把 download 换成真实地址（CDN / 对象存储）即可上线，留空则跳客服。
+var DL = {
+  ex5:      '',   // XCATCrossSender.ex5（MT5 发射端 EA）
+  copy:     '',   // XCAT-Cross_Copy_一键安装包.exe（本地跟单端）
+  relay:    ''    // XCAT-Cross_Relay端_一键安装包.exe（VPS 中继）
+};
+function dlUrl(key){
+  return DL[key] || '/help#service';
+}
+var SOURCE = [
+  {
+    ic:'📡', name:'XCAT 发射端（EA）', meta:'XCATCrossSender.ex5 · 适用于 MetaTrader 5',
+    tags:['信号源提供者','MT5 内置'], who:'信号源方',
+    desc:'把信号从 MT5 主账号发出的 EA。<b>只有信号源提供者需要安装</b>，普通跟单用户无需安装。',
+    steps:['下载 ex5 文件，放到 MT5 的 <b>MQL5/Experts</b> 目录','在 MT5「导航→专家顾问」里找到 XCATCrossSender，拖到主账号图表','按提示开启「允许自动交易」，确认发射端状态为在线'],
+    btn:'下载发射端 EA', key:'ex5'
+  }
+];
+var USER = [
+  {
+    ic:'💻', name:'XCAT-Cross 本地端一键安装包', meta:'XCAT-Cross_Copy_一键安装包.exe · 约 45 MB · Windows 10/11 64 位',
+    tags:['所有跟单用户','本地安装'], who:'用户必装',
+    desc:'你电脑上实际执行跟单的程序。<b>所有想跟单的用户都要安装</b>。安装后登录会员、填入信号源提供的连接地址即可开始跟单。',
+    steps:['下载并运行一键安装包，按向导安装到 D 盘（默认）','打开 XCAT-Cross，用会员账号登录','填入信号源提供的连接地址，绑定从账号','确认引擎在线、账号已连接后开始跟单'],
+    btn:'下载本地端安装包', key:'copy'
+  }
+];
+function card(s){
+  return '<div class="sw">'+
+    '<div class="sw-top"><div class="sw-ic">'+s.ic+'</div><div>'+
+      '<div class="sw-name">'+s.name+'</div><div class="sw-meta">'+s.meta+'</div></div></div>'+
+    '<div class="sw-tags"><span class="who">'+s.who+'</span>'+s.tags.map(function(t){return '<span>'+t+'</span>';}).join('')+'</div>'+
+    '<div class="sw-desc">'+s.desc+'</div>'+
+    '<ol class="sw-steps">'+s.steps.map(function(x){return '<li>'+x+'</li>';}).join('')+'</ol>'+
+    '<div class="sw-btn"><a class="btn btn-primary" href="'+dlUrl(s.key)+'">'+s.btn+'</a></div>'+
+  '</div>';
+}
+var VPS = [
+  {
+    ic:'🔁', name:'Relay 端一键安装包', meta:'XCAT-Cross_Relay端_一键安装包.exe · 约 13 MB · Windows VPS',
+    tags:['信号源提供者','VPS 部署'], who:'信号源方',
+    desc:'中继服务，接收发射端信号并转发给各跟单用户。<b>部署在信号源方的 VPS 上</b>，需 7×24 在线。',
+    steps:['在 Windows VPS 上运行一键安装包，按向导完成安装','用所有者工具包生成/导入配置，填入主账号与信号源信息','确认 Relay 服务已启动并记录连接地址，分发给跟单用户'],
+    btn:'下载 Relay 安装包', key:'relay'
+  }
+];
+document.getElementById('listSource').innerHTML = SOURCE.map(card).join('');
+document.getElementById('listUser').innerHTML = USER.map(card).join('');
+document.getElementById('listVps').innerHTML = VPS.map(card).join('');
+</script>
+</body>
+</html>

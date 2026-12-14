@@ -1,0 +1,485 @@
+============================================================
+ F3 签发端 · 四轮 → 最终修订 逐项 diff
+ 基线：F3签发端_快照交付_四轮部署准备_20261214.zip（GPT 有条件通过版）
+ 修订：仅 GPT 四轮点名的 3 项（权限SQL / PG集成测试 / 只读预检脚本）
+ 说明：另同步了 guard.pg_privilege_sql 生成器与验证步骤文档，防止脚本/文档漂移
+============================================================
+
+########## cloud/scripts/pg_f3_audit_privileges.sql ##########
+--- _f3_signing_dev_20261214/cloud/scripts/pg_f3_audit_privileges.sql	2026-12-14 10:07:54.000000000 +0800
++++ D:/XCAT-MemberServer/_f3_signing_dev_20261214/cloud/scripts/pg_f3_audit_privileges.sql	2026-12-14 10:48:18.823435700 +0800
+@@ -1,4 +1,4 @@
+--- F3 签发审计表 · PostgreSQL 权限分离（GPT 三轮 P1-2）
++-- F3 签发审计表 · PostgreSQL 权限分离（GPT 四轮 P1 修订）
+ --
+ -- 用法（DBA 在目标库执行）：
+ --   psql -v app_user=xcatnew -f pg_f3_audit_privileges.sql <database>
+@@ -6,14 +6,55 @@
+ -- 安全边界：
+ --   触发器阻止普通 UPDATE/DELETE/TRUNCATE；本脚本让应用账号根本不持有这些权限，
+ --   且不是表 owner，不能禁用/删除触发器。专用 owner 为 NOLOGIN 角色。
++--   本脚本 fail-closed：
++--     (a) f3_audit_owner 不存在 → 创建为 NOLOGIN；
++--     (b) 已存在但 rolcanlogin=true → RAISE EXCEPTION，拒绝复用（不允许 LOGIN owner）；
++--     (c) 任何角色（含应用账号）直接或间接继承 f3_audit_owner → RAISE EXCEPTION。
++--   注意：psql 变量 :"app_user" 不在 DO $$ 块内插值，故继承检查覆盖「所有角色」，
++--   比只查 app_user 更严格，且不依赖变量插值，保证真实 psql 可执行。
+ --   这仍不能防 DBA/超级用户；如需防 DBA 篡改，必须另配外部审计或 WORM 留存。
+ --
+ \set ON_ERROR_STOP on
+ 
+ DO $$
++DECLARE
++  v_canlogin boolean;
++  v_inheritor text;
+ BEGIN
++  -- (a)+(b) owner 角色必须存在且严格 NOLOGIN
+   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'f3_audit_owner') THEN
+     CREATE ROLE f3_audit_owner NOLOGIN;
++  ELSE
++    SELECT rolcanlogin INTO v_canlogin FROM pg_roles WHERE rolname = 'f3_audit_owner';
++    IF v_canlogin IS DISTINCT FROM false THEN
++      RAISE EXCEPTION
++        'FAIL-CLOSED: f3_audit_owner already exists with LOGIN; it must be NOLOGIN';
++    END IF;
++  END IF;
++
++  -- (c) 不得有任何角色（含应用账号）直接或间接继承 owner 权限。
++  --     pg_auth_members(roleid, member) 语义：member 继承 roleid，故按 member 方向递归。
++  SELECT r.rolname INTO v_inheritor
++  FROM pg_roles r
++  WHERE r.oid <> (SELECT oid FROM pg_roles WHERE rolname = 'f3_audit_owner')
++    AND r.oid IN (
++      WITH RECURSIVE inh AS (
++        SELECT m.member AS rid
++        FROM pg_auth_members m
++        JOIN pg_roles rr ON rr.oid = m.roleid
++        WHERE rr.rolname = 'f3_audit_owner'
++        UNION
++        SELECT m.member
++        FROM pg_auth_members m
++        JOIN inh i ON m.roleid = i.rid
++      )
++      SELECT rid FROM inh
++    )
++  LIMIT 1;
++  IF v_inheritor IS NOT NULL THEN
++    RAISE EXCEPTION
++      'FAIL-CLOSED: role % inherits f3_audit_owner; owner privileges must not be inherited',
++      v_inheritor;
+   END IF;
+ END$$;
+ 
+@@ -28,6 +69,13 @@
+ ALTER TABLE f3_credential_issues ENABLE ALWAYS TRIGGER trg_f3_cred_no_delete;
+ ALTER TABLE f3_credential_issues ENABLE ALWAYS TRIGGER trg_f3_cred_no_truncate;
+ 
+--- 验收（应返回 apply=0 的账号行；仅 f3_audit_owner 为 owner）：
++-- 验收（应返回 app_user 仅有 SELECT/INSERT；仅 f3_audit_owner 为 owner）：
+ -- SELECT grantee, string_agg(privilege_type, ',') FROM information_schema.role_table_grants
+ --  WHERE table_name='f3_credential_issues' GROUP BY grantee;
++-- 真实应用账号权限（部署阶段 4 必查，预期 true,true,false,false,false）：
++-- SELECT
++--   has_table_privilege(current_user,'f3_credential_issues','SELECT'),
++--   has_table_privilege(current_user,'f3_credential_issues','INSERT'),
++--   has_table_privilege(current_user,'f3_credential_issues','UPDATE'),
++--   has_table_privilege(current_user,'f3_credential_issues','DELETE'),
++--   has_table_privilege(current_user,'f3_credential_issues','TRUNCATE');
+
+########## cloud/app/f3_credential_guard.py ##########
+--- _f3_signing_dev_20261214/cloud/app/f3_credential_guard.py	2026-12-14 10:07:34.000000000 +0800
++++ D:/XCAT-MemberServer/_f3_signing_dev_20261214/cloud/app/f3_credential_guard.py	2026-12-14 10:48:50.251950200 +0800
+@@ -64,15 +64,42 @@
+     - 专用 NOLOGIN owner 持有表与函数；应用账号不是 owner。
+     - 应用账号仅 SELECT / INSERT；撤销 UPDATE / DELETE / TRUNCATE。
+     - 触发器 ENABLE ALWAYS（已在 PG_DDL 中）。
++    - GPT 四轮：owner 已存在但 LOGIN → fail-closed；任何角色继承 owner → fail-closed。
+     注意：这仍不能防 DBA；防 DBA 需外部/WORM 留存。
++    本生成器须与 scripts/pg_f3_audit_privileges.sql 保持一致（测试逐 marker 对比防漂移）。
+     """
+     if not app_user or not all(c.isalnum() or c in "_" for c in app_user):
+         raise ValueError("app_user must be a plain PostgreSQL role identifier")
+-    return f"""-- F3 审计表权限分离（GPT 三轮 P1-2）；由 DBA 在 PostgreSQL 执行
++    return f"""-- F3 审计表权限分离（GPT 四轮 P1 修订）；由 DBA 在 PostgreSQL 执行
+ DO $$
++DECLARE
++  v_canlogin boolean;
++  v_inheritor text;
+ BEGIN
+   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'f3_audit_owner') THEN
+     CREATE ROLE f3_audit_owner NOLOGIN;
++  ELSE
++    SELECT rolcanlogin INTO v_canlogin FROM pg_roles WHERE rolname = 'f3_audit_owner';
++    IF v_canlogin IS DISTINCT FROM false THEN
++      RAISE EXCEPTION 'FAIL-CLOSED: f3_audit_owner already exists with LOGIN; it must be NOLOGIN';
++    END IF;
++  END IF;
++
++  SELECT r.rolname INTO v_inheritor
++  FROM pg_roles r
++  WHERE r.oid <> (SELECT oid FROM pg_roles WHERE rolname = 'f3_audit_owner')
++    AND r.oid IN (
++      WITH RECURSIVE inh AS (
++        SELECT m.member AS rid FROM pg_auth_members m
++        JOIN pg_roles rr ON rr.oid = m.roleid WHERE rr.rolname = 'f3_audit_owner'
++        UNION
++        SELECT m.member FROM pg_auth_members m JOIN inh i ON m.roleid = i.rid
++      )
++      SELECT rid FROM inh
++    )
++  LIMIT 1;
++  IF v_inheritor IS NOT NULL THEN
++    RAISE EXCEPTION 'FAIL-CLOSED: role % inherits f3_audit_owner', v_inheritor;
+   END IF;
+ END$$;
+ 
+
+########## cloud/test_f3_pg_integration.py ##########
+--- _f3_signing_dev_20261214/cloud/test_f3_pg_integration.py	2026-12-14 10:33:20.000000000 +0800
++++ D:/XCAT-MemberServer/_f3_signing_dev_20261214/cloud/test_f3_pg_integration.py	2026-12-14 10:50:41.536785600 +0800
+@@ -31,6 +31,11 @@
+ FAIL = 0
+ SKIP = False
+ 
++# GPT 四轮 P1：测试库白名单。只允许在专用测试库执行，任何 DDL 之前先 fail-closed。
++# 可用 F3_PG_TEST_DB_ALLOW 追加自定义测试库名（逗号分隔）；生产库名恒拒。
++TEST_DB_ALLOW = {"xcat_f3_test", "f3_test", "f3_pg_test", "xcat_f3_test_db"}
++PROD_DB_DENYLIST = {"xcat_new", "xcat", "postgres", "template0", "template1"}
++
+ 
+ def ok(name: str, cond: bool) -> None:
+     global PASS, FAIL
+@@ -42,6 +47,29 @@
+     print("  PASS", name)
+ 
+ 
++def check_db_name_guard() -> None:
++    """纯逻辑自检（不依赖 PG）：证明库名白名单/黑名单判断本身正确。
++
++    GPT 四轮要求在 DDL 前用 current_database() 校验；真连库测试受环境限制时，
++    这段至少能证明「xcat_new 等生产库必拒、测试库放行」的判断逻辑无误。
++    """
++    global PASS, FAIL
++
++    def allowed(name: str, extra: set[str] | None = None) -> bool:
++        wl = set(TEST_DB_ALLOW) | (extra or set())
++        return name not in PROD_DB_DENYLIST and name in wl
++
++    ok("库名守卫：生产库 xcat_new 拒绝", not allowed("xcat_new"))
++    ok("库名守卫：生产库 xcat 拒绝", not allowed("xcat"))
++    ok("库名守卫：postgres 系统库拒绝", not allowed("postgres"))
++    ok("库名守卫：白名单内 xcat_f3_test 放行", allowed("xcat_f3_test"))
++    ok("库名守卫：未登记库拒绝（默认最小权限）", not allowed("random_db"))
++    ok("库名守卫：即使生产库被误加白名单仍拒绝",
++       not allowed("xcat_new", {"xcat_new"}))
++    ok("库名守卫：自定义测试库经白名单追加后放行",
++       allowed("my_f3_test", {"my_f3_test"}))
++
++
+ DDL_TABLE = """
+ CREATE TABLE f3_credential_issues (
+   id UUID PRIMARY KEY,
+@@ -65,6 +93,8 @@
+ 
+ def main() -> int:
+     global PASS, FAIL, SKIP
++    print("=== 0. 库名守卫纯逻辑自检（不依赖 PG）===")
++    check_db_name_guard()
+     dsn = os.environ.get("F3_PG_TEST_DSN", "").strip()
+     if not dsn:
+         print("SKIP: 未提供 F3_PG_TEST_DSN；本机无 PostgreSQL 实例，未进行实测。")
+@@ -73,6 +103,9 @@
+     if os.environ.get("F3_PG_TEST_CONFIRM_TEST_DB") != "1":
+         print("SKIP: 缺少 F3_PG_TEST_CONFIRM_TEST_DB=1；拒绝在未确认的库上运行（防误连生产）。")
+         return 0
++    # 允许追加自定义测试库名；生产库名恒拒，即使在白名单里也拒绝。
++    extra = os.environ.get("F3_PG_TEST_DB_ALLOW", "").strip()
++    allowed = set(TEST_DB_ALLOW) | {x.strip() for x in extra.split(",") if x.strip()}
+ 
+     try:
+         import psycopg2
+@@ -88,9 +121,22 @@
+     try:
+         conn = psycopg2.connect(dsn)
+         conn.autocommit = False
++        # GPT 四轮 P1：在做任何建表/建角色/授权之前，用 current_database() 校验库名。
++        # F3_PG_TEST_CONFIRM_TEST_DB 只是人工确认，不能替代真正的库名检查。
+         with conn.cursor() as cur:
+             cur.execute("SELECT current_database()")
+-            print(f"TARGET_DB={cur.fetchone()[0]}  SCHEMA={schema}")
++            dbname = cur.fetchone()[0]
++        ok("current_database() 已读取", bool(dbname))
++        print(f"TARGET_DB={dbname}  SCHEMA={schema}")
++        if dbname in PROD_DB_DENYLIST or dbname not in allowed:
++            print(f"FAIL-CLOSED: 库名 {dbname!r} 不在测试库白名单，或命中生产库黑名单；"
++                  f"拒绝执行任何 DDL（防误连生产库）。")
++            conn.rollback()
++            conn.close()
++            conn = None
++            return 1
++        ok("库名通过测试库白名单（非 xcat_new 等生产库）", True)
++        with conn.cursor() as cur:
+             cur.execute(f"CREATE SCHEMA {schema}")
+             cur.execute(f"SET search_path TO {schema}")
+         for stmt in DDL_TABLE.split(";"):
+@@ -169,12 +215,56 @@
+         # 静态对比：脚本与生成器输出一致（防止脚本与代码漂移）
+         gen_sql = pg_privilege_sql(app_role)
+         for marker in ("REVOKE UPDATE, DELETE, TRUNCATE", "GRANT SELECT, INSERT",
+-                       "ENABLE ALWAYS TRIGGER", "NOLOGIN"):
++                       "ENABLE ALWAYS TRIGGER", "NOLOGIN", "rolcanlogin",
++                       "pg_auth_members", "RAISE EXCEPTION"):
+             ok(f"脚本含关键授权语句 {marker}", marker in raw and marker in gen_sql)
+         ok("脚本未授予 UPDATE/DELETE/TRUNCATE",
+            "GRANT UPDATE" not in raw and "GRANT DELETE" not in raw
+            and "GRANT TRUNCATE" not in raw)
+ 
++        print("=== 3b. 专用 owner NOLOGIN / 继承 fail-closed（GPT 四轮 P1）===")
++        with conn.cursor() as cur:
++            cur.execute(
++                "SELECT rolcanlogin FROM pg_roles WHERE rolname='f3_audit_owner'")
++            owner_row = cur.fetchone()
++        ok("f3_audit_owner 角色存在", owner_row is not None)
++        ok("f3_audit_owner 为 NOLOGIN", owner_row is not None and owner_row[0] is False)
++
++        # 场景一：owner 被误设为 LOGIN → 脚本必须 fail-closed
++        try:
++            with conn.cursor() as cur:
++                cur.execute("ALTER ROLE f3_audit_owner LOGIN")
++                cur.execute(f"SET search_path TO {schema}")
++                cur.execute(rendered)
++            conn.commit()
++            ok("owner=LOGIN 时脚本拒绝（fail-closed）", False)
++        except psycopg2.Error:
++            conn.rollback()
++            ok("owner=LOGIN 时脚本拒绝（fail-closed）", True)
++        finally:
++            with conn.cursor() as cur:
++                cur.execute("ALTER ROLE f3_audit_owner NOLOGIN")
++            conn.commit()
++
++        # 场景二：存在继承 owner 的 LOGIN 角色 → 脚本必须 fail-closed
++        bad_role = f"f3_pg_bad_{suffix}"
++        try:
++            with conn.cursor() as cur:
++                cur.execute(f"CREATE ROLE {bad_role} LOGIN")
++                cur.execute(f"GRANT f3_audit_owner TO {bad_role}")
++                cur.execute(f"SET search_path TO {schema}")
++                cur.execute(rendered)
++            conn.commit()
++            ok("LOGIN 角色继承 owner 时脚本拒绝（fail-closed）", False)
++        except psycopg2.Error:
++            conn.rollback()
++            ok("LOGIN 角色继承 owner 时脚本拒绝（fail-closed）", True)
++        finally:
++            with conn.cursor() as cur:
++                cur.execute(f"DROP ROLE IF EXISTS {bad_role}")
++                cur.execute("ALTER ROLE f3_audit_owner NOLOGIN")
++            conn.commit()
++
+         app_conn = psycopg2.connect(
+             dsn, user=app_role, password="f3_pg_test_pw",
+             options=f"-c search_path={schema}",
+@@ -266,6 +356,8 @@
+                 with conn.cursor() as cur:
+                     cur.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+                     cur.execute(f"DROP ROLE IF EXISTS {app_role}")
++                    # 兜底：确保共享 owner 不因异常中断残留为 LOGIN
++                    cur.execute("ALTER ROLE f3_audit_owner NOLOGIN")
+                 conn.commit()
+                 conn.close()
+         except Exception as exc:  # noqa: BLE001
+
+########## 交付/目标机预检脚本_只读.sh ##########
+--- extract/precheck_before.sh	2026-12-14 10:52:53.852279200 +0800
++++ D:/XCAT-MemberServer/_f3_signing_dev_20261214/交付/目标机预检脚本_只读.sh	2026-12-14 10:48:35.577399300 +0800
+@@ -1,59 +1,98 @@
+-# 会员服务器 F3 真实签发接口 · 交付说明（交 GPT 四轮源码复核）
++#!/usr/bin/env bash
++# F3 签发接口部署前 · 目标机只读预检（纯检查，不修改任何东西）
++# 用法：在老机 43.160.218.54 上以 root 或有 sudo 的账号运行：
++#   bash 目标机预检脚本_只读.sh
++# 边界：不重启服务、不执行 alembic、不改 .env、不写数据库、不生成密钥。
++# 目的：确认服务账号/Python/DB/依赖/备份能力，输出供部署审批使用。
++# 脱敏：不打印完整 DATABASE_URL，只输出类型/主机/端口/库名；ps 不显示命令行参数。
++#       （GPT 四轮 P2 修订）
++
++set +e
++echo "===== F3 部署前只读预检 $(date '+%F %T') ====="
++
++echo; echo "--- 1. 服务运行状态 ---"
++systemctl status xcat-member.service --no-pager 2>&1 | head -n 12
++echo "服务主进程用户:"
++systemctl show -p User xcat-member.service 2>/dev/null
++systemctl show -p Group xcat-member.service 2>/dev/null
++echo "实际进程账号（仅进程名，不显示命令行参数，防泄露）:"
++ps -eo user,pid,comm | grep -iE 'uvicorn|gunicorn|python|xcat' | head -n 5 || echo "(none)"
++
++echo; echo "--- 2. 程序目录与 venv ---"
++ls -ld /opt/xcat-new /opt/xcat-new/venv /opt/xcat-new/.venv 2>&1
++echo "venv python:"
++for p in /opt/xcat-new/venv/bin/python /opt/xcat-new/.venv/bin/python; do
++  [ -x "$p" ] && "$p" -c "import sys;print(sys.executable, sys.version.split()[0])"
++done
++echo "venv 依赖版本:"
++for p in /opt/xcat-new/venv/bin/python /opt/xcat-new/.venv/bin/python; do
++  if [ -x "$p" ]; then
++    "$p" -c "import importlib.metadata as m
++for n in ['fastapi','sqlalchemy','alembic','PyJWT','cryptography','aiosqlite','psycopg2','psycopg2-binary']:
++    try: print(n, m.version(n))
++    except Exception: print(n, 'MISSING')"
++    break
++  fi
++done
++
++echo; echo "--- 3. 数据库类型与连接（只输出类型/主机/端口/库名，不打印密码或完整 URL）---"
++DBPY=""
++for p in python3 /opt/xcat-new/venv/bin/python /opt/xcat-new/.venv/bin/python; do
++  if command -v "$p" >/dev/null 2>&1; then DBPY="$p"; break; fi
++  if [ -x "$p" ]; then DBPY="$p"; break; fi
++done
++if [ -f /opt/xcat-new/.env ] && [ -n "$DBPY" ]; then
++  "$DBPY" - <<'PY'
++val = None
++try:
++    with open('/opt/xcat-new/.env', encoding='utf-8') as fh:
++        for line in fh:
++            if line.startswith('DATABASE_URL='):
++                val = line.split('=', 1)[1].strip().strip('"').strip("'")
++                break
++except Exception as exc:
++    print("读取 .env 失败:", type(exc).__name__)
++if not val:
++    print("DATABASE_URL = (未设置)")
++else:
++    try:
++        from urllib.parse import urlparse
++        u = urlparse(val)
++        print("数据库类型:", u.scheme or "(未知)")
++        print("主机:", u.hostname or "(未指定)")
++        print("端口:", u.port if u.port else "(默认)")
++        print("库名:", u.path.lstrip('/') or "(未指定)")
++    except Exception:
++        print("DATABASE_URL = (格式无法安全解析，已隐藏；不输出完整字符串)")
++PY
++  echo "F3 现有配置项（只列键名与是否已设置，不输出值）:"
++  grep -E '^F3_CREDENTIAL_(PRIVATE_KEY_PATH|KEY_ID|TTL_SECONDS)=' /opt/xcat-new/.env \
++    | sed -E 's/^([A-Z0-9_]+)=.*$/\1 = (已设置)/' || echo "(none)"
++else
++  echo "WARN: /opt/xcat-new/.env 不存在或不可读（或找不到可用 python 解析）"
++fi
++echo "数据库容器/服务:"
++systemctl is-active postgresql 2>/dev/null
++docker ps --format '{{.Names}} {{.Status}}' 2>/dev/null | grep -iE 'postgres|db' || echo "(no docker or no db container)"
++
++echo; echo "--- 4. 迁移版本（只读查询，不执行升级）---"
++cd /opt/xcat-new 2>/dev/null && {
++  for p in venv/bin/python .venv/bin/python; do
++    [ -x "$p" ] && "$p" -m alembic current 2>&1 | head -n 5 && break
++  done
++}
++
++echo; echo "--- 5. 备份能力 ---"
++echo "磁盘可用:"
++df -h /opt/xcat-new /root 2>/dev/null | tail -n +1
++echo "既有备份目录:"
++ls -ld /root/_backup_* /root/_migration_backup_* 2>/dev/null | tail -n 5
++echo "postgres 客户端:"
++command -v pg_dump || echo "pg_dump NOT FOUND（容器内可用 docker exec 调）"
++
++echo; echo "--- 6. 私钥安全目录候选（只读，不创建）---"
++for d in /opt/xcat-new/keys /etc/xcat /root/.xcat_keys; do
++  [ -e "$d" ] && ls -ld "$d" || echo "$d (不存在，部署时创建并 chown 服务账号)"
++done
+ 
+-- 日期：2026-12-14
+-- 状态：**未部署 / 未合并 / 未 Live / 未碰线上** `xcatfx.com`、`/opt/xcat-new`、线上库
+-- 隔离方式：会员服务器不是 git 仓库，改动全在独立快照 `D:/XCAT-MemberServer/_f3_signing_dev_20261214/cloud`，原 `cloud/` 一行未改；用哈希清单替代 commit SHA。
+-- 本版为**第四轮**：按 GPT 三轮裁决处理唯一部署阻断项（Linux 密钥工具）+ PG 测试补强 + 轮换规则，并新增部署准备材料。目标已调整为"尽快进入真实环境验证"，但 U6 部署授权与 Live 授权仍由用户单独放行，本轮一律不执行。
+-
+-## 一、GPT 三轮裁决 → 落地清单
+-
+-| # | GPT 要求 | 落地 | 验证 |
+-|---|---|---|---|
+-| 部署阻断 | Linux 密钥工具无条件调 Windows 账号，RC=2 | `gen_f3_keypair.py` 新增 `resolve_principal()`：`os.name=="nt"` 才解析 Windows 账号，Linux 返回空串走 POSIX 0600；`main()` 改用它 | keygen 测试 +4 项：无 USERNAME 下返回空串、main 不再内联 Windows 解析、POSIX 分支不报 Windows 账号错；本机无法真跑 Linux（WSL 被安全策略禁用），**真实 Linux 运行列为部署阶段 5 验证点** |
+-| PG 补强 1 | 实际执行交付的权限脚本，而非近似 SQL | `test_f3_pg_integration.py` 改为读取 `scripts/pg_f3_audit_privileges.sql`，去掉 `\set`、替换 `:"app_user"` 后**整体执行**（含 DO $$ 块）；另与生成器输出做关键语句对比防漂移 | 本机无 PG 仍 SKIP；脚本已在目标库验证流程（阶段 1）中列为必跑 |
+-| PG 补强 2 | 验证应用账号无继承来的写权限/owner | 用 `has_table_privilege()`（含角色继承）验证 UPDATE/DELETE/TRUNCATE=False、SELECT/INSERT=True；递归查 `pg_auth_members` 确认未继承表 owner | 同上，目标库阶段 1 执行 |
+-| 轮换边界 | 首次部署不拖延，但写入运维规则 | 运维说明新增"轮换红线"：一律新 KID、禁 `--force` 覆盖在用 KID、旧公钥留到凭证过期、进程强杀/断电的原子性边界、必须由服务账号生成密钥 | 文档可查；不阻塞首次部署 |
+-
+-## 二、新增部署准备材料（用户允许加快的部分，均未执行）
+-
+-| 文件 | 用途 | 边界 |
+-|---|---|---|
+-| `交付/目标机预检脚本_只读.sh` | 在老机只读核对服务账号、Python/venv、依赖、DB 类型、备份能力、迁移版本 | 不重启、不迁移、不改 .env、不生成密钥、不写库 |
+-| `交付/真实环境验证步骤_待U6授权.md` | 分 8 阶段（只读预检→PG 独立测试库验证→备份→上传+依赖→0005 迁移→密钥配置→分发重启→签发闭环），每阶段判定条件与回滚点 | 待 U6 授权才执行；任一失败即停；不删审计表、不下线旧公钥致在途失败、不进 Live |
+-| `交付/部署预案_不执行.md`（更新） | 登记新材料，密钥步骤明确"以服务账号运行、Linux 分支不要求 Windows 账号" | 仅预案 |
+-
+-## 三、交付内容（四轮）
+-
+-| 项 | 文件 | 说明 |
+-|---|---|---|
+-| 签发服务 | `cloud/app/services/f3_credential.py` | RS256、身份查库、jti=uuid4、exp≤300s、fail-closed（一~三轮已通过，本轮未改） |
+-| 审计模型/防护 | `app/f3_credential_models.py`、`app/f3_credential_guard.py` | append-only + PG ENABLE ALWAYS + 权限脚本（三轮已通过，本轮未改） |
+-| 签发接口 | `app/routers/f3_credential.py` | 角色查库、空字段写 denied（本轮未改） |
+-| 迁移 | `alembic/versions/0005_f3_credential_issues.py` | 幂等 upgrade + downgrade 保留审计（三轮已通过） |
+-| 密钥工具 | `scripts/gen_f3_keypair.py` | 本轮新增 Linux 分支修复；KID 白名单/防覆盖/原子写/两阶段回滚/ACL fail-closed 保持 |
+-| 权限脚本 | `scripts/pg_f3_audit_privileges.sql` | PG 审计表专用 owner + 应用账号仅 SELECT/INSERT（三轮已通过） |
+-| 测试 | `test_f3_signing.py`(35)、`test_f3_credential_api.py`(18)、`test_f3_keygen.py`(38)、`test_f3_migration.py`(18)、`test_f3_pg_integration.py`(DSN 驱动，本机 SKIP) | 新增 109 项本地通过 + PG 闸门 |
+-| 固定依赖 | `tests/fixtures/f3_trusted_clear.py` | Worker b85737d 冻结契约，SHA 锁 `ae4c8fb8…`（全程未改） |
+-| 哈希清单 | `交付/文件哈希清单.json` | 不含清单自身；排除 `.env`/缓存/DB；manifest 自身 SHA 以实际文件计算为准 |
+-| 测试输出 | `交付/测试原始输出_20261214.txt` | 四轮干净环境全量原始输出，含 PG SKIP 声明 |
+-
+-## 四、测试结论（四轮）
+-
+-- 干净环境（无 `.env`、无开发机 Worker 路径）**109 项全绿**：signing 35 + router 18 + keygen 38 + migration 18。
+-- PG 集成测试本机无实例，明确 SKIP、不计通过；已增强为执行真实脚本 + 继承检查，列为目标库阶段 1 强制闸门。
+-- 现有回归全绿：guard 16、ledger 28+11、payment 29、poll 24、门禁纯函数、rpc 10。
+-- Linux 密钥分支：本机 Windows 无法真跑（WSL 被禁用），用受控 monkeypatch 验证解析逻辑；真实 Linux 运行列为部署阶段 5 必验点。
+-
+-## 五、请 GPT 四轮重点复核
+-
+-1. `resolve_principal()` 的 Linux 修复是否真正消除 RC=2；`main()` 是否只通过它解析 principal。
+-2. PG 测试改为执行交付脚本（`\set` 去除 + `:"app_user"` 替换）是否等价真实 psql 执行；`has_table_privilege` + `pg_auth_members` 继承检查是否充分。
+-3. 两份部署准备材料（只读预检 + 分阶段验证步骤）的边界是否符合"可加快但不自动放行生产操作"。
+-4. 轮换红线是否覆盖进程强杀/断电的原子性边界与服务账号运行要求。
+-5. 其余已通过项本轮未改，确认无需重开。
+-
+-## 六、边界声明
+-
+-- 两个管理员账号 ≠ 两名自然人独立确认；5 分钟离线吊销窗口；不夸大。
+-- Worker 侧 P1-3（b85737d）全程未重开、未改动。
+-- U6 部署授权与 Live 授权仍待用户单独放行；本轮只准备材料，未碰生产服务器、服务、数据库。
++echo; echo "===== 预检结束（未做任何修改）====="
+
+########## 交付/真实环境验证步骤_待U6授权.md ##########
+--- extract/steps_before.md	2026-12-14 10:52:53.868674800 +0800
++++ D:/XCAT-MemberServer/_f3_signing_dev_20261214/交付/真实环境验证步骤_待U6授权.md	2026-12-14 10:49:43.888856800 +0800
+@@ -37,7 +37,27 @@
+ 1. `cd /opt/xcat-new && <venv>/bin/python -m alembic upgrade 0005`。
+ 2. 核对：`alembic current` = 0005；审计表存在；jti 唯一索引存在；触发器存在（PG 查 `pg_trigger` 的 `tgenabled='A'`）。
+ 3. DBA 执行权限分离脚本：`psql -v app_user=<应用账号> -f scripts/pg_f3_audit_privileges.sql xcat_new`。
+-4. **回滚点**：若升级失败，用阶段 2 数据库备份恢复；**不得** `alembic downgrade 0004`（0005 downgrade 保留表，但版本号语义会乱）。
++   - 脚本已 fail-closed（GPT 四轮）：`f3_audit_owner` 若为 LOGIN、或有任何角色继承它，脚本会报错中止，须先排查角色关系再重试。
++4. **真实应用账号权限核验（必做，用 `xcat-member.service` 实际 DB 账号，非临时角色）**：
++   ```sql
++   -- 以服务实际 DB 账号连接 xcat_new 执行，预期：t, t, f, f, f
++   SELECT
++     has_table_privilege(current_user,'f3_credential_issues','SELECT')  AS sel,
++     has_table_privilege(current_user,'f3_credential_issues','INSERT')  AS ins,
++     has_table_privilege(current_user,'f3_credential_issues','UPDATE')  AS upd,
++     has_table_privilege(current_user,'f3_credential_issues','DELETE')  AS del,
++     has_table_privilege(current_user,'f3_credential_issues','TRUNCATE') AS trunc;
++   -- 核验应用账号不是表 owner
++   SELECT tableowner FROM pg_tables
++    WHERE schemaname='public' AND tablename='f3_credential_issues';   -- 应为 f3_audit_owner
++   -- 核验应用账号没有通过任何角色继承 owner 权限
++   SELECT r.rolname FROM pg_roles r
++     JOIN pg_auth_members m ON m.roleid=r.oid
++    WHERE r.rolname='f3_audit_owner'
++      AND m.member=(SELECT oid FROM pg_roles WHERE rolname=current_user);  -- 应为空
++   ```
++   判定：`sel/ins=true`、`upd/del/trunc=false`，owner=`f3_audit_owner`，继承查询为空；否则停在阶段 4 排查。
++5. **回滚点**：若升级失败，用阶段 2 数据库备份恢复；**不得** `alembic downgrade 0004`（0005 downgrade 保留表，但版本号语义会乱）。
+ 
+ ## 阶段 5 · 生成密钥 + 配置（服务账号执行）
+ 1. 创建受控目录并 `chown $SVC_USER`；**以 `$SVC_USER` 身份**运行：

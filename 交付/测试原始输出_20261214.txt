@@ -1,0 +1,207 @@
+F3 签发端 · 终审修订（第五轮）· 干净环境完整测试原始输出
+环境：无 .env / 无开发机 Worker 绝对路径 / Python 3.12 venv_test
+生成时间：2026-12-14
+修订：PG 测试实例级隔离（P1）+ 应用账号间接权限（P2）+ 目标字段首尾空白拒绝（P2）
+注意：PG 真连库本机明确 SKIP，不计通过；库名/实例端点守卫 + owner 静态检查可跑。
+============================================================
+
+################ test_f3_signing.py ################
+=== 1. 签发契约 ===
+  PASS header alg=RS256
+  PASS header kid 正确
+  PASS iss 对齐
+  PASS aud 对齐
+  PASS purpose 对齐
+  PASS sub=admin
+  PASS role 来自库参数
+  PASS iat 正确
+  PASS exp=iat+300
+  PASS exp 不超上限
+  PASS jti 是 uuid4
+  PASS worker_id 绑定
+  PASS fault_event_id 绑定
+  PASS meta 不含 token 原文
+  PASS 同秒签发 jti 唯一
+=== 2. fail-closed ===
+  PASS 非法角色拒绝
+  PASS 空 worker_id 拒绝
+  PASS 空 fault_event_id 拒绝
+  PASS 首尾空白 worker_id 拒绝
+  PASS 首尾空白 fault_event_id 拒绝
+  PASS TTL 超 300 拒绝
+  PASS 空 kid 拒绝
+  PASS 非 RSA 私钥拒绝
+=== 3. 端到端互认（Worker 侧验签器）===
+  PASS Worker 侧验签通过
+  PASS 验签身份含目标绑定
+  PASS 跨 worker 复用被拒
+  PASS 跨故障事件复用被拒
+  PASS 过期凭证被拒
+  PASS 篡改签名被拒
+  PASS 双人 pair 验签通过
+  PASS 双人 sub 不同
+  PASS 同一 sub 双凭证被拒
+  PASS 审批人非 super_admin 被拒
+=== 4. 审计表可建表（SQLite）===
+  PASS append-only: UPDATE 被数据库拒绝
+  PASS append-only: DELETE 被数据库拒绝
+  PASS append-only: 历史记录未被修改/删除
+  PASS 审计表可建表且字段完整/无 token
+
+=== RESULT: 37 passed, 0 failed ===
+[exit=0]
+
+################ test_f3_credential_api.py ################
+D:\XCAT-MemberServer\.venv_test\Lib\site-packages\fastapi\testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+  from starlette.testclient import TestClient as TestClient  # noqa
+=== router 层：角色来源 / fail-closed / 审计 ===
+  PASS 密钥未配置返回 503
+  PASS 未配置写 denied 审计
+  PASS super_admin 签发返回 200
+  PASS 响应含 credential/kid
+  PASS 响应 role=super_admin（来自库）
+  PASS 写 issued 审计
+  PASS token.jti == audit.jti（真实对账）
+  PASS token.sub == audit.admin_id
+  PASS token.role == audit.role
+  PASS 审计无 token 原文
+  PASS 伪造 admin_id/role 被忽略仍 200
+  PASS 审计 admin_id 来自库非请求体
+  PASS finance 角色返回 403
+  PASS finance 写 denied 审计
+  PASS 空 worker_id 返回 400（非 422）
+  PASS 空字段写 denied 审计
+  PASS 首尾空白 worker_id 返回 400
+  PASS 首尾空白 fault_event_id 返回 400
+  PASS 首尾空白写 denied 审计(whitespace_padded)
+  PASS KID 配置字段存在且可读
+  PASS KID 配置写入被路由读取
+
+=== RESULT: 21 passed, 0 failed ===
+[exit=0]
+
+################ test_f3_keygen.py ################
+=== 1. 正常生成 ===
+  PASS 首次生成返回 0
+  PASS 私钥文件产出
+  PASS 公钥环含 kid-A
+  PASS 输出含 KEYPAIR_MATCH=verified
+  PASS 磁盘私钥派生公钥 == 公钥环条目
+=== 2. 拒绝覆盖 / --force 轮换确认 ===
+  PASS 同 KID 重复生成被拒（非 0）
+  PASS 提示 rotation confirmation
+  PASS --force 显式轮换确认成功
+=== 3. 损坏公钥环 fail-closed ===
+  PASS 损坏公钥环导致生成失败
+  PASS 损坏公钥环未被清空
+  PASS 未产出新私钥（前置中止）
+=== 4. 非对象公钥环 fail-closed ===
+  PASS 非对象公钥环导致失败
+  PASS 非对象公钥环未被覆盖
+=== 5. 公钥环原子写入始终合法 ===
+  PASS 公钥环是 dict 且含 kid-A
+  PASS 追加 kid-D 成功
+  PASS 追加后旧 kid-A 保留
+=== 6. P2-1 KID 输入安全 ===
+  PASS 非法 KID '../evil' 被拒
+  PASS 非法 KID 'a/b' 被拒
+  PASS 非法 KID 'a\\b' 被拒
+  PASS 非法 KID '..' 被拒
+  PASS 非法 KID '.' 被拒
+  PASS 非法 KID '' 被拒
+  PASS 非法 KID 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' 被拒
+  PASS 非法 KID 未产出任何私钥
+=== 7. P1-4 两阶段提交：中断回滚且不错配 ===
+  PASS 基线密钥生成成功
+  PASS 写入中断导致提交失败
+  PASS 回滚后原私钥字节不变
+  PASS 回滚后原公钥环字节不变
+  PASS 回滚后公私仍匹配
+  PASS 回滚后无残留新私钥
+=== 8. P1-3 Windows ACL fail-closed 实测 ===
+  PASS 私钥 ACL 唯一主体 == 当前服务账号
+  PASS 注入 Everyone 后 ACL 验证拒绝
+=== 9. pywin32 缺失 fail-closed（静态约束）===
+  PASS pywin32 缺失抛 KeygenError 而非 Warning
+  PASS icacls 返回码被检查
+=== 10. GPT 三轮 Linux 阻断修复：resolve_principal 不依赖 USERNAME ===
+  PASS Linux 无 USERNAME 时 resolve_principal(None) 返回空串（不抛错）
+  PASS Linux 显式 principal 也被忽略（POSIX 无 ACL 主体）
+  PASS main() 通过 resolve_principal 解析 principal（不再无条件调 Windows 解析）
+  PASS POSIX 分支不因缺 Windows 账号报错
+
+=== RESULT: 38 passed, 0 failed ===
+[exit=0]
+
+################ test_f3_migration.py ################
+=== 1. 首次升级 stamp 0004 → upgrade 0005 ===
+  PASS stamp 0004 成功
+  PASS upgrade 0005 成功
+  PASS 版本号为 0005
+  PASS 审计表已创建
+  PASS 两个防篡改触发器就位
+  PASS issued 记录写入成功
+=== 2. append-only 触发器拒绝 UPDATE / DELETE ===
+  PASS UPDATE 被拒绝
+  PASS DELETE 被拒绝
+=== 3. downgrade 0004（no-op）保留表与数据 ===
+  PASS downgrade 0004 成功
+  PASS 版本号变为 0004
+  PASS 回滚后表仍在
+  PASS 回滚后历史记录仍在
+=== 4. P1-1 核心：再次 upgrade 0005 幂等成功 ===
+  PASS 误 downgrade 后重新 upgrade 成功（不再因表已存在失败）
+  PASS 版本号恢复 0005
+  PASS 重新升级后历史记录未丢失
+  PASS 重新升级后仍可写入新记录
+  PASS 重复 jti 被唯一索引拒绝
+  PASS guard 自检确认触发器就位
+
+=== RESULT: 18 passed, 0 failed ===
+[exit=0]
+
+################ test_f3_pg_integration.py ################
+=== 0a. 库名守卫纯逻辑自检（不依赖 PG）===
+  PASS 库名守卫：生产库 xcat_new 拒绝
+  PASS 库名守卫：生产库 xcat 拒绝
+  PASS 库名守卫：postgres 系统库拒绝
+  PASS 库名守卫：白名单内 xcat_f3_test 放行
+  PASS 库名守卫：未登记库拒绝（默认最小权限）
+  PASS 库名守卫：即使生产库被误加白名单仍拒绝
+  PASS 库名守卫：自定义测试库经白名单追加后放行
+=== 0b. 实例端点守卫纯逻辑自检（不依赖 PG）===
+  PASS 实例守卫：未声明端点拒绝
+  PASS 实例守卫：声明生产端点拒绝
+  PASS 实例守卫：声明生产库机端点拒绝
+  PASS 实例守卫：实际端点与声明不符拒绝
+  PASS 实例守卫：合法独立测试实例放行
+=== 0c. 静态确认：测试不修改共享 owner（不依赖 PG，AST 精确）===
+  PASS execute() 语句均无对共享 owner 的 ALTER ROLE/GRANT
+  PASS 存在专属临时 owner 前缀 f3_pg_owner_
+  PASS 交付脚本执行前把共享 owner 替换为临时 owner
+SKIP: 未提供 F3_PG_TEST_DSN；本机无 PostgreSQL 实例，未进行实测。
+This is NOT a pass. 部署前必须在【独立测试实例】实跑本脚本并留存原始输出。
+[exit=0]
+
+################ 现有回归（原目录带 .env） ################
+--- test_guard_units.py ---
+
+=== ALL 16 CHECKS PASSED ===
+--- test_ledger_units.py ---
+
+=== ALL 28 CHECKS PASSED ===
+--- test_payment_units.py ---
+
+ALL_PAYMENT_UNITS_PASSED=29
+--- test_units_entitlements.py ---
+
+✅ 门禁纯函数测试全部通过
+--- test_poll_schedule.py ---
+
+ALL_POLL_SCHEDULE_PASSED=24
+--- test_ledger_api.py ---
+
+=== ALL 11 API CHECKS PASSED ===
+--- test_rpc_providers.py ---
+  PASS 切换后收款地址一致
+OFFLINE_RPC_SELFCHECK_PASSED=10

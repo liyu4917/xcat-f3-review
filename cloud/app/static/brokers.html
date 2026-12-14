@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>经纪商 · XCAT</title>
+<link rel="stylesheet" href="/static/site.css?v=8">
+</head>
+<body data-nav="brokers">
+<div class="app">
+  <div id="topbar"></div>
+  <div id="desktopnav"></div>
+
+  <div class="wrap">
+    <div class="sec-h"><h2>经纪商</h2><span class="muted" style="font-size:12px">真实牌照 · 开户导流</span></div>
+    <div class="searchbar"><span style="color:var(--dim)">🔍</span><input id="q" placeholder="搜索券商名称 / 牌照类型"></div>
+    <div id="list"><div class="empty">加载中…</div></div>
+  </div>
+
+  <div id="tabbar"></div>
+</div>
+<script src="/static/site.js?v=8"></script>
+<script>
+const DEMO = [
+  {name:'TMGM', logo:'TM', score:9.1, region:'澳大利亚 ASIC', tags:['澳大利亚 ASIC 全牌照（MM）'], desc:'低点差 · 快速开户', link:'#'},
+  {name:'PRCBroker', logo:'PR', score:8.0, region:'CYSEC / VFSC', tags:['CYSEC 外汇直通牌照（STP）','VFSC 衍生品交易牌照（EP）'], desc:'多牌照监管', link:'#'},
+  {name:'CG FinTech', logo:'CG', score:8.9, region:'澳大利亚 ASIC', tags:['ASIC 机构外汇代理（RTO）'], desc:'机构级流动性', link:'#'},
+  {name:'D prime 德璞资本', logo:'DP', score:8.9, region:'塞浦路斯 CYSEC', tags:['CYSEC 全牌照（MM）','ASIC 衍生品交易牌照'], desc:'全球多牌照', link:'#'}
+];
+function card(b){
+  return '<div class="list-card">'+
+    '<div class="row1"><div class="avatar">'+XCAT.esc(b.logo)+'</div>'+
+    '<div class="title"><h3>'+XCAT.esc(b.name)+'</h3><p>'+XCAT.esc(b.region)+'</p></div>'+
+    '<span class="score">'+XCAT.esc(b.score)+' 分</span></div>'+
+    '<div>'+b.tags.map(t=>'<span class="tag">'+XCAT.esc(t)+'</span>').join('')+'</div>'+
+    '<div class="foot"><span class="kv">'+XCAT.esc(b.desc)+'</span>'+
+    '<div style="display:flex;gap:8px"><a class="btn btn-ghost btn-sm" href="#">详情</a>'+
+    '<a class="btn btn-primary btn-sm" href="'+XCAT.esc(b.link)+'">注册开户</a></div></div></div>';
+}
+async function load(){
+  let list = DEMO;
+  try{
+    const r = await fetch('/api/brokers');
+    if(r.ok){ const d = await r.json(); if(Array.isArray(d)&&d.length) list = d; }
+  }catch(e){}
+  const q = document.getElementById('q').value.trim();
+  if(q) list = list.filter(b=>(b.name+' '+b.region+' '+b.tags.join('')).toLowerCase().includes(q.toLowerCase()));
+  document.getElementById('list').innerHTML = list.map(card).join('');
+}
+document.getElementById('q').addEventListener('input', load);
+load();
+</script>
+</body>
+</html>

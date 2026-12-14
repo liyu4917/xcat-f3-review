@@ -1,0 +1,24 @@
+# XCAT 会员系统运行依赖（前三刀 0.4.0 + 收益 + 门禁）
+# 版本来自本地端到端验证通过的 .venv_test 环境，逐项 pin 以保证线上一致。
+fastapi==0.166.0
+starlette==1.10.0
+uvicorn==0.56.0
+pydantic==2.14.4
+pydantic-settings==2.16.4
+python-dotenv==1.2.4
+SQLAlchemy==2.1.10
+alembic==1.20.1
+aiosqlite==0.22.1
+psycopg2-binary==2.9.13
+asyncpg==0.30.0
+PyJWT==2.15.1
+# F3 专用凭证签发（RS256 的 PKCS1v15/SHA256 后端），版本与 venv_test 实测一致。
+cryptography==51.0.1
+bcrypt==5.1.0
+email-validator==2.4.0
+redis==8.2.0
+httpx==0.29.0
+
+# BSC-USDT 支付底座（第四刀才会用到，底座代码 import 依赖，故一并安装）
+web3==8.0.0
+bip_utils==2.14.1

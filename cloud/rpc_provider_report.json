@@ -1,0 +1,77 @@
+[
+  {
+    "name": "ankr",
+    "endpoint": "ankr@rpc.ankr.com",
+    "requests": 4,
+    "latency_ms": {
+      "chain_id": 1054.1,
+      "get_code": 1913.4,
+      "decimals": 866.9,
+      "head": 1072.8
+    },
+    "errors": {
+      "chain_id": "rpc_error",
+      "get_code": "rpc_error",
+      "decimals": "rpc_error",
+      "head": "rpc_error"
+    },
+    "counts": {
+      "small_logs": null,
+      "wide_logs": null,
+      "chain_ok": false,
+      "token_ok": false,
+      "receipt_consistent": null
+    },
+    "status": "degraded"
+  },
+  {
+    "name": "drpc",
+    "endpoint": "drpc@bsc.drpc.org",
+    "requests": 4,
+    "latency_ms": {
+      "chain_id": 1651.9,
+      "get_code": 5024.4,
+      "decimals": 2842.0,
+      "head": 3287.3
+    },
+    "errors": {
+      "chain_id": "http_error",
+      "get_code": "transport_error",
+      "decimals": "http_error",
+      "head": "http_error"
+    },
+    "counts": {
+      "small_logs": null,
+      "wide_logs": null,
+      "chain_ok": false,
+      "token_ok": false,
+      "receipt_consistent": null
+    },
+    "status": "degraded"
+  },
+  {
+    "name": "nodereal",
+    "endpoint": "nodereal@bsc-dataseed.bnbchain.org",
+    "requests": 6,
+    "latency_ms": {
+      "chain_id": 1885.9,
+      "get_code": 1267.2,
+      "decimals": 1823.5,
+      "head": 992.5,
+      "getlogs_small": 832.4,
+      "getlogs_wide": 856.3
+    },
+    "errors": {
+      "getlogs_small": "rpc_error",
+      "getlogs_wide": "rpc_error"
+    },
+    "counts": {
+      "small_logs": null,
+      "wide_logs": null,
+      "chain_ok": true,
+      "token_ok": true,
+      "receipt_consistent": null
+    },
+    "status": "degraded"
+  }
+]

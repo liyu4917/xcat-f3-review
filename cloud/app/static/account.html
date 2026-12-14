@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>账户 · XCAT</title>
+<link rel="stylesheet" href="/static/site.css?v=8">
+</head>
+<body data-nav="account">
+<div class="app">
+  <div id="topbar"></div>
+  <div id="desktopnav"></div>
+  <div class="wrap">
+    <div id="gate" style="display:none" class="card">
+      <div class="empty"><div class="ic">🔒</div><div>请先登录会员查看跟单账户</div>
+      <a class="btn btn-primary" href="/login" style="margin-top:14px">前往登录</a></div>
+    </div>
+    <div id="content" style="display:none">
+      <div class="sec-h"><h2>账户 · 跟单资产</h2><span class="badge-vip" id="roleBadge">会员</span></div>
+      <div class="card">
+        <div class="muted" style="font-size:12px">我的订阅 · 主账号</div>
+        <div id="subs"><div class="muted" style="padding:14px 0">加载中…</div></div>
+      </div>
+      <div class="card">
+        <div class="muted" style="font-size:12px">我的从账号 · 本机</div>
+        <div class="notice" style="margin-top:10px">从账号、凭证与机器码由 XCAT-Cross 客户端上报，网页端暂为只读展示。</div>
+        <div id="slaves" style="margin-top:10px">
+          <div style="display:flex;justify-content:space-between;font-size:13px;padding:8px 0;border-bottom:1px solid #1c2c4d">
+            <span>MT5 · 未连接</span><span class="dim">在软件内查看实时状态</span>
+          </div>
+        </div>
+      </div>
+      <div style="display:flex;gap:10px;margin-top:16px">
+        <a class="btn btn-ghost" href="/user" style="flex:1">换机接管</a>
+        <a class="btn btn-ghost" href="/user" style="flex:1">跟单设置</a>
+      </div>
+    </div>
+  </div>
+  <div id="tabbar"></div>
+</div>
+<script src="/static/site.js?v=8"></script>
+<script>
+(async function(){
+  if(!XCAT.token()){ document.getElementById('gate').style.display='block'; return; }
+  document.getElementById('content').style.display='block';
+  document.getElementById('roleBadge').textContent = XCAT.roleBadge();
+  const r = await XCAT.api('/api/entitlements/my');
+  const box = document.getElementById('subs');
+  if(!r.ok){ box.innerHTML='<div class="muted" style="padding:14px 0">暂无订阅</div>'; return; }
+  if(!r.data.length){ box.innerHTML='<div class="empty"><div class="ic">📭</div>暂无订阅<br><a class="btn btn-primary btn-sm" href="/subscribe" style="margin-top:12px">去订阅</a></div>'; return; }
+  box.innerHTML = r.data.map(e=>{
+    const days = e.days_remaining==null ? '—' : e.days_remaining;
+    return '<div style="padding:12px 0;border-bottom:1px solid #1c2c4d">'+
+      '<div style="display:flex;justify-content:space-between"><span style="font-weight:700">'+XCAT.esc(e.source_key)+'</span>'+
+      '<span class="'+(days>0?'c-up':'c-down')+'" style="font-size:12px">'+(days>0?'剩余 '+days+' 天':'已到期')+'</span></div>'+
+      '<div class="muted" style="font-size:11px;margin-top:4px">'+XCAT.esc(e.max_followers||1)+' 个账号 · '+XCAT.esc(e.status)+'</div></div>';
+  }).join('');
+})();
+</script>
+</body>
+</html>

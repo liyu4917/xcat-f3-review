@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>帮助中心 · XCAT</title>
+<link rel="stylesheet" href="/static/site.css?v=8">
+</head>
+<body data-nav="me">
+<div class="app">
+  <div id="topbar"></div>
+  <div id="desktopnav"></div>
+  <div class="wrap">
+    <div class="sec-h"><h2>帮助中心</h2></div>
+    <div class="card" id="faq"></div>
+    <div class="card" id="service" style="margin-top:12px">
+      <div style="font-weight:700;margin-bottom:8px">联系客服</div>
+      <div class="muted" style="font-size:13px">QQ：158324917<br>服务时间：09:00 - 22:00</div>
+    </div>
+  </div>
+  <div id="tabbar"></div>
+</div>
+<script src="/static/site.js?v=8"></script>
+<script>
+const FAQ = [
+  ['如何注册会员？','点击首页「会员中心」或顶部「注册」，填写邮箱和密码即可。推广期无需邮箱验证码。'],
+  ['如何订阅信号源？','在「信号广场」选择主账号，进入详情页点「订阅」，选择套餐与账号数，完成支付即成为 VIP。'],
+  ['支付支持什么方式？','支持 BSC · BEP-20 网络的 USDT。请注意只接受 BEP-20，转错链无法到账。'],
+  ['订阅到期后还能跟单吗？','到期且有未平仓时，继续跟平不跟开，全部平仓后停止；到期且无未平仓则停止跟单。'],
+  ['收益数据为什么看不到？','收益仅对已订阅会员开放，未登录/未订阅不展示任何业绩数据。'],
+  ['可以在两台电脑登录吗？','会员单点使用，新设备登录会强制接管旧会话，旧设备停止跟单。']
+];
+document.getElementById('faq').innerHTML = FAQ.map(([q,a],i)=>
+  '<div style="padding:12px 0;border-bottom:1px solid #1c2c4d">'+
+  '<div style="font-weight:700;font-size:13px">Q'+(i+1)+'. '+XCAT.esc(q)+'</div>'+
+  '<div class="muted" style="font-size:12px;margin-top:6px;line-height:1.7">'+XCAT.esc(a)+'</div></div>'
+).join('');
+</script>
+</body>
+</html>

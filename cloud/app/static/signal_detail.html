@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>XCAT 信号中心</title>
+<style>
+  :root{
+    --bg:#0a1020; --card:#111c33; --card2:#15223d; --border:#22335a;
+    --txt:#e8eef8; --sub:#8fa2c4; --dim:#5f7299;
+    --up:#12c47d; --down:#ff4d4f; --brand:#00d4ff; --gold:#f5b942;
+    --l1:#12c47d; --l2:#f5b942; --l3:#7c8bab;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{
+    background:radial-gradient(1200px 600px at 50% -10%,#16264a 0%,#0a1020 60%);
+    color:var(--txt);
+    font-family:"Microsoft YaHei","PingFang SC","Segoe UI",sans-serif;
+    min-height:100vh;padding:24px 12px 60px;line-height:1.5;
+  }
+  .phone{max-width:448px;margin:0 auto;background:var(--bg);
+    border:1px solid var(--border);border-radius:22px;overflow:hidden;
+    box-shadow:0 24px 80px rgba(0,0,0,.55)}
+  .topbar{display:flex;align-items:center;justify-content:space-between;
+    padding:14px 16px;border-bottom:1px solid var(--border);
+    background:linear-gradient(180deg,#132446,#0e1930)}
+  .topbar .tt{font-size:15px;font-weight:600;display:flex;align-items:center;gap:8px}
+  .topbar .tt .brand-logo{width:24px;height:24px;flex:0 0 auto;display:inline-flex}
+  .topbar .tt .brand-logo img{width:100%;height:100%;display:block;object-fit:contain;border-radius:6px}
+  .topbar .arrow{color:var(--sub);font-size:20px;width:24px}
+  .topbar .share{color:var(--sub);font-size:13px}
+  .hero{padding:18px 16px 14px;border-bottom:8px solid #070d19}
+  .hero-row{display:flex;align-items:center;gap:12px}
+  .avatar{width:52px;height:52px;border-radius:14px;flex:0 0 auto;
+    background:linear-gradient(135deg,#2b4a8a,#0d2a5e);
+    display:flex;align-items:center;justify-content:center;
+    font-size:24px;border:1px solid #3a5aa0}
+  .hero-name{flex:1;min-width:0}
+  .hero-name h1{font-size:16px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .hero-name p{font-size:11px;color:var(--sub);margin-top:3px}
+  .badge{display:inline-block;font-size:10px;padding:1px 6px;border-radius:4px;margin-left:6px;vertical-align:middle;font-weight:600}
+  .b-l1{color:var(--l1);background:rgba(18,196,125,.12);border:1px solid rgba(18,196,125,.35)}
+  .sub-btn{font-size:12px;padding:7px 14px;border-radius:8px;border:0;cursor:pointer;
+    background:linear-gradient(135deg,#00b8e6,#0077c2);color:#fff;font-weight:600;white-space:nowrap}
+  .stats3{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:18px;text-align:center}
+  .stats3 .v{font-size:20px;font-weight:700;letter-spacing:.3px}
+  .stats3 .k{font-size:11px;color:var(--sub);margin-top:2px}
+  .c-up{color:var(--up)!important}.c-down{color:var(--down)!important}.c-brand{color:var(--brand)!important}
+  .adv{display:grid;grid-template-columns:repeat(3,1fr);gap:1px;background:var(--border);margin:16px 0 0;border-radius:10px;overflow:hidden}
+  .adv div{background:var(--card);padding:10px 6px;text-align:center}
+  .adv .av{font-size:13px;font-weight:600}
+  .adv .ak{font-size:10px;color:var(--dim);margin-top:2px}
+  .sec{padding:16px;border-bottom:8px solid #070d19}
+  .sec-h{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}
+  .sec-h h2{font-size:14px;font-weight:600;display:flex;align-items:center;gap:7px}
+  .sec-h h2::before{content:"";width:3px;height:14px;background:var(--brand);border-radius:2px}
+  .tabs{display:flex;gap:4px}
+  .tab{font-size:11px;color:var(--sub);padding:4px 8px;border-radius:6px;cursor:pointer;background:#16243f;border:1px solid transparent}
+  .tab.on{color:#fff;background:#1e3a6b;border-color:#2f57a0}
+  .chart{width:100%;height:150px;display:block}
+  .src{font-size:10px;color:var(--dim);margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .lv{font-size:9px;padding:1px 5px;border-radius:3px;font-weight:600}
+  .lv1{color:var(--l1);border:1px solid var(--l1)}
+  table{width:100%;border-collapse:collapse;font-size:11px}
+  th,td{padding:7px 4px;text-align:center;border-bottom:1px solid #1c2c4d}
+  th{color:var(--sub);font-weight:500;font-size:10px}
+  td.left,th.left{text-align:left}
+  .risk-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}
+  .risk-grid div{background:var(--card2);border:1px solid var(--border);border-radius:8px;padding:9px}
+  .risk-grid .rv{font-size:15px;font-weight:600}
+  .risk-grid .rk{font-size:10px;color:var(--sub);margin-top:2px}
+  .plan-card{background:linear-gradient(135deg,#16264a,#0f1c36);border:1px solid #2b4a8a;border-radius:12px;padding:16px}
+  .plan-row{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}
+  .price{font-size:20px;font-weight:700;color:var(--gold)}
+  .notice{font-size:11px;color:var(--gold);background:rgba(245,185,66,.08);border:1px solid rgba(245,185,66,.28);border-radius:8px;padding:8px 10px;margin-top:10px}
+  .intro{font-size:12px;color:var(--sub);line-height:1.8}
+  .intro b{color:var(--txt)}
+  .status{font-size:11px;color:var(--dim);text-align:center;padding:10px}
+
+  /* ===== 电脑宽屏响应式：顶部通栏 + 左右双栏 ===== */
+  @media (min-width:1024px){
+    body{padding:24px 24px 60px}
+    .phone{max-width:1180px;border-radius:18px;display:grid;gap:0;
+      grid-template-columns:minmax(0,1.75fr) minmax(300px,1fr);
+      grid-template-areas:
+        "top top"
+        "hero hero"
+        "equity risk"
+        "monthly risk"
+        "daily intro"
+        "deals sub"
+        "status status";}
+    .topbar{grid-area:top}
+    .hero{grid-area:hero;border-bottom:1px solid var(--border)}
+    .hero-row{gap:16px}
+    .avatar{width:58px;height:58px;font-size:26px}
+    .hero-name h1{font-size:19px}
+    .sub-btn{font-size:13px;padding:9px 20px}
+    .stats3{max-width:560px;margin-top:16px}
+    .stats3 .v{font-size:26px}
+    .adv{max-width:720px;grid-template-columns:repeat(6,1fr)}
+    .sec{border-bottom:1px solid var(--border)}
+    .sec.equity{grid-area:equity}
+    .sec.monthly{grid-area:monthly}
+    .sec.daily{grid-area:daily}
+    .sec.risk{grid-area:risk}
+    .sec.deals{grid-area:deals}
+    .sec.intro{grid-area:intro}
+    .sec.sub{grid-area:sub}
+    .chart{height:200px}
+    .status{grid-area:status}
+  }
+  @media (min-width:768px) and (max-width:1023px){
+    .phone{max-width:720px}
+    .adv{grid-template-columns:repeat(6,1fr)}
+    .chart{height:180px}
+  }
+  @media (max-width:420px){
+    body{padding:12px 6px 40px}
+    .stats3 .v{font-size:17px}
+    .adv .av{font-size:12px}
+    .sec{padding:14px 10px}
+  }
+  /* 第三刀：订阅门禁遮罩（固定在视口，打开即可见，不随长页面滚动） */
+  /* 门禁遮罩：完全不透明纯色，背后内容一点不透；z-index 高于数据区 */
+  .gate{display:none;position:fixed;inset:0;z-index:50;background:#0a1020;align-items:center;justify-content:center;flex-direction:column;padding:30px 22px;text-align:center}
+  /* 门禁激活时，.phone 下所有数据子块从渲染树彻底隐藏（display:none，非透明遮挡），只留遮罩 */
+  body.gated .phone > :not(.gate){display:none !important;}
+  .gate.show{display:flex;flex-direction:column}
+  .gate-ic{font-size:46px;margin-bottom:12px}
+  .gate h2{font-size:19px;color:var(--txt);margin-bottom:8px}
+  .gate p{font-size:13px;color:var(--sub);line-height:1.7;max-width:320px;margin:0 auto 20px}
+  .gate .lock-tip{font-size:12px;color:var(--dim);margin-top:14px}
+  .gate button{border:none;border-radius:10px;padding:12px 26px;font-size:15px;font-weight:600;cursor:pointer;background:linear-gradient(135deg,#00b8e6,#0077c2);color:#fff}
+  .gate button.ghost{background:transparent;border:1px solid var(--line);color:var(--sub);margin-top:10px}
+  .phone{position:relative}
+</style>
+</head>
+<body>
+<div class="phone">
+  <div class="topbar">
+    <div class="arrow">‹</div>
+    <div class="tt"><span class="brand-logo"><img src="/static/xcat_logo.png?v=8" alt="XCAT"></span>信号源详情</div>
+    <div class="share">分享</div>
+  </div>
+
+  <div class="hero">
+    <div class="hero-row">
+      <div class="avatar">₿</div>
+      <div class="hero-name">
+        <h1 id="srcTitle">信号源<span class="badge b-l1" id="lvlBadge">L1实盘</span></h1>
+        <p id="srcMeta">数据加载中…</p>
+      </div>
+      <button class="sub-btn" id="heroSub">＋ 订阅</button>
+    </div>
+    <div class="stats3">
+      <div><div class="v c-up" id="totalRet">—</div><div class="k">累计收益率</div></div>
+      <div><div class="v c-brand" id="winRate">—</div><div class="k">胜率</div></div>
+      <div><div class="v c-up" id="netProfit">—</div><div class="k">累计净收益</div></div>
+    </div>
+    <div class="adv">
+      <div><div class="av" id="advWin">—</div><div class="ak">胜率</div></div>
+      <div><div class="av" id="advDeals">—</div><div class="ak">平仓笔数</div></div>
+      <div><div class="av" id="advSym">—</div><div class="ak">交易品种</div></div>
+      <div><div class="av" id="advPF">—</div><div class="ak">盈亏比</div></div>
+      <div><div class="av" id="advDD">—</div><div class="ak">最大回撤</div></div>
+      <div><div class="av" id="advVol">—</div><div class="ak">日均波动</div></div>
+    </div>
+  </div>
+
+  <div class="sec equity">
+    <div class="sec-h">
+      <h2>收益表现 · 净值曲线</h2>
+      <div class="tabs">
+        <div class="tab" data-p="1m">本月</div><div class="tab" data-p="3m">近3月</div>
+        <div class="tab" data-p="1y">今年</div><div class="tab on" data-p="all">全部</div>
+      </div>
+    </div>
+    <svg class="chart" id="equityChart" viewBox="0 0 416 150" preserveAspectRatio="none"></svg>
+    <div class="src"><span class="lv lv1">L1</span><span id="srcNote1">实盘直采 · 主账号 MT5 历史成交</span></div>
+  </div>
+
+  <div class="sec monthly">
+    <div class="sec-h"><h2>月度收益统计</h2></div>
+    <table><thead><tr><th class="left">月份</th><th>盈利</th><th>亏损</th><th>净收益</th></tr></thead><tbody id="monthRows"></tbody></table>
+    <div class="src"><span class="lv lv1">L1</span>按自然月汇总已平仓成交</div>
+  </div>
+
+  <div class="sec daily">
+    <div class="sec-h"><h2>每日收益</h2></div>
+    <svg class="chart" id="dailyChart" viewBox="0 0 416 150" preserveAspectRatio="none"></svg>
+    <div class="src"><span class="lv lv1">L1</span>绿=盈利 红=亏损（国际惯例）</div>
+  </div>
+
+  <div class="sec risk">
+    <div class="sec-h"><h2>风险分析</h2></div>
+    <div class="risk-grid">
+      <div><div class="rv c-down" id="maxdd">—</div><div class="rk">最大回撤</div></div>
+      <div><div class="rv" id="pf">—</div><div class="rk">盈亏比</div></div>
+      <div><div class="rv" id="win2">—</div><div class="rk">胜率</div></div>
+      <div><div class="rv" id="vol">—</div><div class="rk">日均波动</div></div>
+    </div>
+    <div class="src"><span class="lv lv1">L1</span>基于已平仓成交净值曲线计算</div>
+  </div>
+
+  <div class="sec deals">
+    <div class="sec-h"><h2>历史交易</h2></div>
+    <table><thead><tr><th class="left">时间</th><th>品种</th><th>方向</th><th>手数</th><th>盈亏</th></tr></thead><tbody id="dealRows"></tbody></table>
+    <div class="src"><span class="lv lv1">L1</span>最近 60 笔平仓成交</div>
+  </div>
+
+  <div class="sec intro">
+    <div class="sec-h"><h2>策略介绍</h2></div>
+    <div class="intro">
+      <b>数据来源：</b>主账号 MT5 历史成交，每天增量读取一次，按 deal_ticket 去重，历史永久保留。<br>
+      <b>风险提示：</b>历史业绩不代表未来收益，跟单有风险，入市需谨慎。<br>
+      <b>口径：</b>首版采用已平仓成交净额统计（L1 实盘直采）；单位净值法/份额账本为后续升级项。
+    </div>
+  </div>
+
+  <div class="sec sub">
+    <div class="sec-h"><h2>独立订阅</h2></div>
+    <div class="plan-card">
+      <div class="plan-row"><div class="price">订阅后解锁跟单</div><span class="lv lv1">L1实盘</span></div>
+      <div class="notice" id="notice">完整收益数据仅对已订阅会员开放，未登录/未订阅不展示任何业绩。</div>
+    </div>
+  </div>
+
+  <div class="status" id="statusLine"></div>
+
+  <!-- 第三刀：订阅门禁遮罩（未登录/未订阅/到期时覆盖内容） -->
+  <div class="gate" id="gate">
+    <div class="gate-ic" id="gateIcon">🔒</div>
+    <h2 id="gateTitle">登录后查看</h2>
+    <p id="gateDesc">该信号源的收益数据仅对已登录并订阅的会员开放。</p>
+    <button id="gateBtn">前往登录 / 订阅</button>
+    <button class="ghost" id="gateBtn2" style="display:none">返回</button>
+    <div class="lock-tip" id="gateTip">XCAT · 会员信号中心</div>
+  </div>
+</div>
+
+<script>
+const NUM = v => (typeof v === 'number' ? v : 0);
+const money = (v,cur) => (v>=0?'+':'-') + cur + Math.abs(v).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
+const pct = v => (v>=0?'+':'') + NUM(v).toFixed(2) + '%';
+let S=null;
+// 第三刀：信号源标识 + 会员 token；收益 API 需要登录 + 有效订阅。
+const SOURCE_KEY=(location.pathname.match(/\/signal\/([^/]+)/)||[])[1]||'';
+// 动态读取 token：退出登录后按浏览器返回回到本页时，能感知到登录态已清除
+function getToken(){return localStorage.getItem('xcat_token')||localStorage.getItem('xcat_user_token')||'';}
+
+function showGate(icon,title,desc,btnText){
+  const g=document.getElementById('gate');
+  document.getElementById('gateIcon').textContent=icon;
+  document.getElementById('gateTitle').textContent=title;
+  document.getElementById('gateDesc').textContent=desc;
+  document.getElementById('gateBtn').textContent=btnText||'前往登录 / 订阅';
+  g.classList.add('show');
+  document.body.classList.add('gated');   // 数据区 display:none，从渲染树移除
+}
+function hideGate(){
+  document.getElementById('gate').classList.remove('show');
+  document.body.classList.remove('gated'); // 解除门禁才恢复数据区
+}
+
+async function load(){
+  if(!SOURCE_KEY){document.getElementById('statusLine').textContent='缺少信号源标识（访问路径应为 /signal/账号）';return;}
+  const TOKEN=getToken();
+  if(!TOKEN){
+    showGate('🔒','请先登录会员','该信号源的收益数据仅对已登录并订阅的会员开放。请先登录会员中心。','前往登录');
+    return;
+  }
+  try{
+    const res=await fetch('/api/performance/sources/'+encodeURIComponent(SOURCE_KEY)+'/stats?t='+Date.now(),{
+      headers:{'Authorization':'Bearer '+TOKEN}
+    });
+    if(res.status===401){
+      localStorage.removeItem('xcat_token');localStorage.removeItem('xcat_user_token');
+      showGate('⏰','登录已过期','您的登录已过期，请重新登录会员中心后再查看。','重新登录');
+      return;
+    }
+    if(res.status===403){
+      const d=await res.json().catch(()=>({}));
+      const detail=(d&&d.detail)||{};
+      const code=typeof detail==='string'?detail:(detail.code||'no_entitlement');
+      const msg=typeof detail==='string'?detail:(detail.message||'');
+      if(code==='expired'){
+        showGate('📅','订阅已到期',msg||'您的订阅已到期，请续费后继续查看收益数据。','前往续费');
+      }else if(code==='revoked'){
+        showGate('⛔','订阅已被撤销',msg||'该信号源订阅已被撤销，请联系客服。','联系客服');
+      }else{
+        showGate('🔑','订阅后查看完整收益',msg||'您尚未订阅该信号源。订阅后即可查看完整收益数据与跟单权限。','前往订阅');
+      }
+      return;
+    }
+    if(res.status===404){showGate('📊','暂无收益数据','该信号源尚未完成历史成交导入，请稍后再查看。','返回');return;}
+    if(!res.ok)throw new Error('HTTP '+res.status);
+    S=await res.json();hideGate();render(S);
+    // 已订阅：顶部订阅按钮改为"已订阅"，显示剩余天数
+    const btn=document.getElementById('heroSub');
+    if(btn){btn.textContent='✓ 已订阅';btn.disabled=true;btn.style.opacity='.7';}
+  }catch(e){document.getElementById('statusLine').textContent='数据加载失败：'+e.message;}
+}
+function render(s){
+  const cur=s.currency||'USD',sum=s.summary||{};
+  document.getElementById('srcTitle').innerHTML='信号源 '+(s.source_id||'')+'<span class="badge b-l1">'+(s.data_level||'L1')+'实盘</span>';
+  document.getElementById('srcMeta').textContent=(s.server||'')+' · 账号 '+(s.account_login||'')+' · 更新于 '+(s.as_of||'');
+  const tr=NUM(sum.total_return_pct),np=NUM(sum.net_profit);
+  document.getElementById('totalRet').textContent=pct(tr);document.getElementById('totalRet').className='v '+(tr>=0?'c-up':'c-down');
+  document.getElementById('winRate').textContent=NUM(sum.win_rate_pct).toFixed(2)+'%';
+  document.getElementById('netProfit').textContent=money(np,cur);document.getElementById('netProfit').className='v '+(np>=0?'c-up':'c-down');
+  document.getElementById('advWin').textContent=NUM(sum.win_rate_pct).toFixed(2)+'%';
+  document.getElementById('advDeals').textContent=sum.closed_deals??'—';
+  document.getElementById('advSym').textContent=new Set((s.deals||[]).map(d=>d.symbol)).size+' 种';
+  document.getElementById('advPF').textContent=NUM(sum.profit_factor).toFixed(2);
+  document.getElementById('advDD').textContent=NUM(sum.max_drawdown_pct).toFixed(2)+'%';
+  document.getElementById('advVol').textContent=cur+NUM(sum.avg_daily_vol).toFixed(0);
+  document.getElementById('maxdd').textContent=NUM(sum.max_drawdown_pct).toFixed(2)+'%';
+  document.getElementById('pf').textContent=NUM(sum.profit_factor).toFixed(2);
+  document.getElementById('win2').textContent=NUM(sum.win_rate_pct).toFixed(2)+'%';
+  document.getElementById('vol').textContent=cur+NUM(sum.avg_daily_vol).toFixed(0);
+  document.getElementById('srcNote1').textContent=s.source_note||'实盘直采';
+  const months=s.monthly||[];
+  document.getElementById('monthRows').innerHTML=months.length?months.map(m=>`<tr><td class="left">${m.m}</td><td class="c-up">${money(m.profit,cur)}</td><td class="c-down">${money(m.loss,cur)}</td><td class="${m.net>=0?'c-up':'c-down'}">${money(m.net,cur)}</td></tr>`).join(''):'<tr><td colspan="4">暂无数据</td></tr>';
+  const deals=s.deals||[];
+  document.getElementById('dealRows').innerHTML=deals.length?deals.map(d=>`<tr><td class="left">${d.time}</td><td>${d.symbol}</td><td class="${d.side==='BUY'?'c-up':'c-down'}">${d.side}</td><td>${d.volume}</td><td class="${d.profit>=0?'c-up':'c-down'}">${money(d.profit,cur)}</td></tr>`).join(''):'<tr><td colspan="5">暂无数据</td></tr>';
+  drawEquity('all');drawBars();
+  document.getElementById('statusLine').textContent='统计截止 '+s.generated_at+' · 共 '+(sum.total_deals||0)+' 笔成交';
+}
+function drawLine(id,pts,color,fill){
+  const el=document.getElementById(id);
+  if(!pts.length){el.innerHTML='<text x="8" y="20" fill="#5f7299" font-size="11">暂无数据</text>';return;}
+  const vals=pts.map(p=>p.v);let min=Math.min(...vals),max=Math.max(...vals);if(max===min)max=min+1;
+  const W=416,H=150,pad=8;
+  const xy=pts.map((p,i)=>[pad+i*((W-2*pad)/Math.max(1,pts.length-1)),H-pad-((p.v-min)/(max-min))*(H-2*pad)]);
+  let d='M'+xy.map(p=>p[0].toFixed(1)+','+p[1].toFixed(1)).join(' L');
+  let area=d+` L${xy[xy.length-1][0].toFixed(1)},${H-pad} L${xy[0][0].toFixed(1)},${H-pad} Z`;
+  el.innerHTML=(fill?`<defs><linearGradient id="g_${id}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${color}" stop-opacity=".35"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs><path d="${area}" fill="url(#g_${id})"/>`:'')+`<path d="${d}" fill="none" stroke="${color}" stroke-width="2"/>`;
+}
+function drawEquity(period){
+  if(!S)return;let pts=S.equity_curve||[];
+  if(period!=='all'&&pts.length){const days={'1m':30,'3m':90,'1y':365}[period]||99999;const cut=new Date(Date.now()-days*86400000).toISOString().slice(0,10);pts=pts.filter(p=>p.t>=cut);}
+  drawLine('equityChart',pts,'#12c47d',true);
+}
+function drawBars(){
+  if(!S)return;const el=document.getElementById('dailyChart');const arr=(S.daily||[]).slice(-40);
+  if(!arr.length){el.innerHTML='<text x="8" y="20" fill="#5f7299" font-size="11">暂无数据</text>';return;}
+  const max=Math.max(...arr.map(a=>Math.abs(a.v)),1);const W=416,H=150,zero=H/2,w=W/arr.length;let s='';
+  arr.forEach((a,i)=>{const h=Math.abs(a.v)/max*(H/2-10);const y=a.v>=0?zero-h:zero;s+=`<rect x="${(i*w+w*0.15).toFixed(1)}" y="${y.toFixed(1)}" width="${(w*0.7).toFixed(1)}" height="${h.toFixed(1)}" fill="${a.v>=0?'#12c47d':'#ff4d4f'}" opacity=".85"/>`;});
+  s+=`<line x1="0" y1="${zero}" x2="${W}" y2="${zero}" stroke="#35508c" stroke-width="1"/>`;el.innerHTML=s;
+}
+document.querySelectorAll('.tab').forEach(t=>t.addEventListener('click',()=>{document.querySelectorAll('.tab').forEach(x=>x.classList.remove('on'));t.classList.add('on');drawEquity(t.dataset.p);}));
+// 订阅按钮直达该信号源的订阅页：看收益/稳定性 → 点订阅 → 套餐/账号数 → 支付
+const SUB_URL='/subscribe?source='+encodeURIComponent(SOURCE_KEY);
+const LOGIN_URL='/login?next='+encodeURIComponent(SUB_URL);
+const GOTO_SUB=()=>{
+  const t=localStorage.getItem('xcat_token')||localStorage.getItem('xcat_user_token');
+  location.href=t?SUB_URL:LOGIN_URL;
+};
+document.getElementById('gateBtn').addEventListener('click',GOTO_SUB);
+document.getElementById('gateBtn2').addEventListener('click',()=>{document.getElementById('gate').classList.remove('show');});
+document.getElementById('heroSub').addEventListener('click',GOTO_SUB);
+load();
+</script>
+</body>
+</html>

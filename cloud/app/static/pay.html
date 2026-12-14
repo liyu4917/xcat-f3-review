@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>支付 · XCAT</title>
+<link rel="stylesheet" href="/static/site.css?v=8">
+</head>
+<body data-nav="subscribe">
+<div class="app">
+  <div id="topbar"></div>
+  <div id="desktopnav"></div>
+  <div class="wrap">
+    <div class="sec-h"><h2>支付订单</h2><span class="muted" style="font-size:12px" id="oNo">—</span></div>
+    <div class="card pay-box">
+      <div class="muted">应付金额（BEP-20 USDT）</div>
+      <div class="pay-amt" id="oAmt">—</div>
+      <div class="status-line" id="status">⏳ 正在加载订单…</div>
+      <div class="qr" id="qr">收款二维码<br>（加载中）</div>
+      <div class="muted" style="font-size:12px;margin-bottom:6px">BSC 收款地址（点击复制）</div>
+      <div class="addr" id="addr" style="cursor:pointer" title="点击复制">加载中…</div>
+      <div class="c-down" style="font-size:12px;line-height:1.6;margin-top:8px;text-align:left">
+        本地址仅对本订单有效，请勿保存复用。订单过期后（含过期后补转）系统将不予自动到账，需人工核验；转错链、少付、多付同样无法自动开通。请确认地址与金额无误后再转账。
+      </div>
+      <div class="notice" style="margin-top:14px;text-align:left">
+        ⚠️ 仅接受 <b>BSC · BEP-20</b> 网络的 USDT，且金额需与上方一致。转错链、少付或多付都无法自动到账。
+      </div>
+    </div>
+    <button class="btn btn-primary btn-block" id="check" style="margin-top:16px">我已转账，立即查询</button>
+    <a class="btn btn-ghost btn-block" href="/user" style="margin-top:10px">取消订单</a>
+  </div>
+  <div id="tabbar"></div>
+</div>
+<script src="/static/site.js?v=8"></script>
+<script>
+const q = new URLSearchParams(location.search);
+const order = q.get('order') || '';
+const addrEl = document.getElementById('addr');
+const statusEl = document.getElementById('status');
+const checkBtn = document.getElementById('check');
+let polling = null;
+let lastStatus = '';
+
+if(!order || order.indexOf('DEMO') === 0){
+  statusEl.textContent = '订单无效或支付通道未就绪，请重新下单';
+  checkBtn.disabled = true;
+}
+document.getElementById('oNo').textContent = order || '—';
+addrEl.onclick = () => {
+  const a = addrEl.textContent.trim();
+  if(a && a.indexOf('0x') === 0 && navigator.clipboard) navigator.clipboard.writeText(a);
+};
+
+function renderQR(text){
+  // 二维码用公共生成服务，仅传收款地址/金额文本，不含任何密钥
+  const qr = document.getElementById('qr');
+  const payload = encodeURIComponent(text || '');
+  qr.innerHTML = '<img alt="收款二维码" style="width:100%;max-width:220px" src="https://api.qrserver.com/v1/create-qr-code/?size=220x220&data='+payload+'">';
+}
+
+function deadlineText(iso){
+  if(!iso) return '';
+  const ms = new Date(iso).getTime() - Date.now();
+  if(ms <= 0) return '订单已过期，请重新下单';
+  const m = Math.floor(ms/60000), s = Math.floor(ms%60000/1000);
+  return '⏳ 请在 '+m+' 分 '+String(s).padStart(2,'0')+' 秒内完成支付';
+}
+
+async function refresh(){
+  const r = await XCAT.api('/api/payments/orders/'+encodeURIComponent(order), {method:'GET'});
+  if(r.status === 401){ location.href='/login?next='+encodeURIComponent(location.pathname+location.search); return; }
+  if(!r.ok || !r.data){ statusEl.textContent = '订单查询失败，请稍后重试'; return; }
+  const d = r.data;
+  const HUMAN_DECIMALS = (d.token_symbol === 'BSC-USD' || d.token_symbol === 'USDT') ? 1e18 : 1e6;
+  document.getElementById('oAmt').textContent = XCAT.money(Number(d.expected_amount_atomic||0)/HUMAN_DECIMALS) + ' USDT';
+
+  if(d.paid){
+    statusEl.textContent = '✅ 支付已确认，正在开启跟单…';
+    statusEl.style.color = 'var(--up)';
+    stopPolling();
+    await issueCredential();
+    return;
+  }
+  const ps = d.payment_status || '';
+  if(ps === 'underpaid') statusEl.textContent = '⚠️ 检测到少付，请补足差额或联系客服';
+  else if(ps === 'overpaid_review') statusEl.textContent = '⚠️ 多付需人工核验，请联系客服';
+  else if(ps === 'expired') { statusEl.textContent = '订单已过期，请重新下单'; stopPolling(); return; }
+  else statusEl.textContent = deadlineText(d.expires_at) || '⏳ 等待付款';
+  lastStatus = ps;
+}
+
+async function issueCredential(){
+  const r = await XCAT.api('/api/payments/orders/'+encodeURIComponent(order)+'/credential', {method:'POST'});
+  if(r.ok && r.data && r.data.credential){
+    try{ sessionStorage.setItem('xcat_activation_credential', JSON.stringify(r.data)); }catch(e){}
+    location.href = '/pay/done?order='+encodeURIComponent(order);
+  }else{
+    statusEl.textContent = '支付已确认，但凭据签发失败，请刷新重试或联系客服';
+  }
+}
+
+function startPolling(){ if(!polling) polling = setInterval(refresh, 5000); }
+function stopPolling(){ if(polling){ clearInterval(polling); polling = null; } }
+
+checkBtn.onclick = async function(){
+  checkBtn.disabled = true; checkBtn.textContent = '查询中…';
+  await refresh();
+  checkBtn.disabled = false; checkBtn.textContent = '我已转账，立即查询';
+};
+
+// 首屏先拉一次订单信息（收款地址/金额），随后自动轮询到账
+(async function init(){
+  const s = await XCAT.api('/api/payments/orders/'+encodeURIComponent(order), {method:'GET'});
+  if(s.status === 401){ location.href='/login?next='+encodeURIComponent(location.pathname+location.search); return; }
+  if(s.ok && s.data && s.data.receive_address){
+    const a = s.data.receive_address;
+    addrEl.textContent = a;
+    const HUMAN_DECIMALS = (s.data.token_symbol === 'BSC-USD' || s.data.token_symbol === 'USDT') ? 1e18 : 1e6;
+    renderQR('bsc:USDT?address='+a+'&amount='+(Number(s.data.expected_amount_atomic||0)/HUMAN_DECIMALS));
+    document.getElementById('oAmt').textContent = XCAT.money(Number(s.data.expected_amount_atomic||0)/HUMAN_DECIMALS) + ' USDT';
+  }
+  await refresh();
+  startPolling();
+})();
+</script>
+</body>
+</html>
