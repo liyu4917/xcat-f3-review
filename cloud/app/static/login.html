@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>登录 · XCAT</title>
+<link rel="stylesheet" href="/static/site.css?v=8">
+</head>
+<body data-nav="me">
+<div class="app">
+  <div id="topbar"></div>
+  <div id="desktopnav"></div>
+  <div class="wrap">
+    <div class="form-title">会员登录</div>
+    <div class="form-sub">登录后可查看已订阅信号源的完整收益</div>
+    <div class="card">
+      <div class="field"><label>邮箱</label><input id="email" type="email" placeholder="you@example.com"></div>
+      <div class="field"><label>密码</label><input id="password" type="password" placeholder="至少 8 位"></div>
+      <button class="btn btn-primary btn-block" id="loginBtn">登录</button>
+      <div id="err" style="color:var(--down);font-size:12px;margin-top:10px;min-height:16px"></div>
+      <div style="display:flex;justify-content:space-between;margin-top:14px;font-size:12px;color:var(--sub)">
+        <a href="/register" style="color:var(--brand)">还没有账号？注册</a>
+        <a href="/help">忘记密码？</a>
+      </div>
+    </div>
+  </div>
+  <div id="tabbar"></div>
+</div>
+<script src="/static/site.js?v=8"></script>
+<script>
+document.getElementById('loginBtn').onclick = async function(){
+  const err = document.getElementById('err'); err.textContent='';
+  const email = document.getElementById('email').value.trim();
+  const password = document.getElementById('password').value;
+  if(!email || !password){ err.textContent='请填写邮箱和密码'; return; }
+  const r = await XCAT.api('/api/auth/login', {method:'POST', json:{email, password}});
+  if(!r.ok){ err.textContent = (r.data&&r.data.detail)||'登录失败'; return; }
+  XCAT.setToken(r.data.access_token);
+  // 拉取用户资料（按 id 展示，服务端徽章以会员中心为准）
+  const me = await XCAT.api('/api/auth/me');
+  XCAT.setUser(me.ok ? me.data : {email:email});
+  location.href = XCAT.nextUrl('/user');
+};
+</script>
+</body>
+</html>

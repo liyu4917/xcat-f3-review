@@ -1,0 +1,3 @@
+# Runtime dependency for the watch-only BIP44 address derivation service.
+# Pinned to a reviewed release; upgrade only with derivation-vector regression tests.
+bip-utils==2.14.1

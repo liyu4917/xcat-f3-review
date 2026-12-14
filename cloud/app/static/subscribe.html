@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>订阅套餐 · XCAT</title>
+<link rel="stylesheet" href="/static/site.css?v=8">
+</head>
+<body data-nav="subscribe">
+<div class="app">
+  <div id="topbar"></div>
+  <div id="desktopnav"></div>
+  <div class="wrap">
+    <div class="sec-h"><h2>订阅套餐</h2><span class="muted" style="font-size:12px">按信号源 × 账号数</span></div>
+
+    <div class="field"><label>选择信号源（主账号）</label>
+      <select id="source"><option value="40035931">40035931</option></select>
+    </div>
+
+    <div class="sec-h" style="margin-top:6px"><h2>套餐</h2></div>
+    <div id="plans"></div>
+
+    <div class="sec-h" style="margin-top:6px"><h2>跟单账号数</h2></div>
+    <div class="card">
+      <div class="stepper">
+        <button id="minus">−</button><span class="n" id="acctN">1</span><button id="plus">+</button>
+        <span class="muted" style="font-size:12px;margin-left:auto">个账号 · 上限 <span id="cap">100</span></span>
+      </div>
+      <div class="notice" style="margin-top:12px">按账号计费。容量以信号源方设置为准，已满时不可新增。</div>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <div style="display:flex;align-items:center;justify-content:space-between">
+        <span class="muted">应付金额</span>
+        <span style="font-size:24px;font-weight:800" class="c-up" id="total">50.00 USDT</span>
+      </div>
+      <button class="btn btn-primary btn-block" id="payBtn" style="margin-top:14px">前往支付</button>
+      <div class="muted" style="font-size:11px;text-align:center;margin-top:10px">BSC · BEP-20 USDT · 支付后自动开启跟单</div>
+    </div>
+  </div>
+  <div id="tabbar"></div>
+</div>
+<script src="/static/site.js?v=8"></script>
+<script>
+// 套餐价后台可改；此处从 API 拉取，失败回退占位价
+let PLANS = [
+  {code:'free', name:'免费推广档', months:1, price:0, free:true, desc:'推广期免费，需正式下单开通'},
+  {code:'m1_1', name:'1 个月 · 单账号', months:1, price:50, desc:'50 USDT / 账号 / 月'},
+  {code:'m1_2', name:'1 个月 · 双账号', months:1, price:40, desc:'40 USDT / 账号 / 月，2 账号起'},
+  {code:'m3',   name:'3 个月 · 季付', months:3, price:45, desc:'45 USDT / 账号 / 月'}
+];
+let sel = 1, acct = 1;
+function renderPlans(){
+  document.getElementById('plans').innerHTML = PLANS.map((p,i)=>
+    '<div class="plan '+(i===sel?'on':'')+'" data-i="'+i+'">'+
+      '<div class="ph"><span class="pn">'+XCAT.esc(p.name)+(p.free?' <span class="badge-free">免费</span>':'')+'</span>'+
+      '<span class="pp">'+(p.free?'免费':p.price+' U')+'</span></div>'+
+      '<div class="pd">'+XCAT.esc(p.desc)+'</div></div>'
+  ).join('');
+}
+function total(){
+  const p = PLANS[sel];
+  const unit = p.free ? 0 : p.price;
+  const amount = unit * acct * p.months;
+  document.getElementById('total').textContent = XCAT.money(amount) + ' USDT';
+}
+document.getElementById('plans').addEventListener('click', e=>{
+  const el = e.target.closest('.plan'); if(!el) return;
+  sel = Number(el.dataset.i);
+  if(PLANS[sel].free) acct = 1;
+  renderPlans(); total();
+});
+document.getElementById('minus').onclick = ()=>{ if(acct>1){acct--;document.getElementById('acctN').textContent=acct;total();} };
+document.getElementById('plus').onclick  = ()=>{ if(acct<100){acct++;document.getElementById('acctN').textContent=acct;total();} };
+document.getElementById('payBtn').onclick = async function(){
+  if(!XCAT.token()){ location.href='/login?next=/subscribe'; return; }
+  const p = PLANS[sel];
+  const payload = {source_key:document.getElementById('source').value, plan_code:p.code, accounts:acct, months:p.months};
+  const r = await XCAT.api('/api/site/orders/preview', {method:'POST', json:payload});
+  const params = new URLSearchParams({source:payload.source_key, plan:p.code, accounts:acct, months:p.months, amount:(p.free?0:p.price*acct*p.months)});
+  location.href = '/checkout?'+params.toString();
+};
+(async function(){
+  try{
+    // 信号源从列表 API 动态拉取；从信号源卡片/详情页跳来时自动选中该源
+    const wanted = new URLSearchParams(location.search).get('source') || '';
+    const sr = await XCAT.api('/api/sources');
+    const list = (sr.ok && Array.isArray(sr.data) && sr.data.length)
+      ? sr.data : [{source_key:'40035931', name:'40035931'}];
+    const sel = document.getElementById('source');
+    sel.innerHTML = list.map(s => '<option value="'+XCAT.esc(s.source_key)+'">'+XCAT.esc(s.name||s.source_key)+'</option>').join('');
+    if(wanted && list.some(s=>s.source_key===wanted)) sel.value = wanted;
+  }catch(e){}
+  try{
+    const pr = await fetch('/api/site/plans');
+    if(pr.ok){ const ps = await pr.json(); if(Array.isArray(ps) && ps.length) PLANS = ps; }
+  }catch(e){}
+  renderPlans(); total();
+})();
+</script>
+</body>
+</html>

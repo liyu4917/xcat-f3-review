@@ -1,0 +1,956 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>XCAT 管理后台</title>
+<style>
+  :root {
+    /* 与收益页 / 会员中心同一套深空蓝配色 */
+    --bg: #0a1020;
+    --bg2: #16264a;
+    --panel: #111c33;
+    --panel2: #15223d;
+    --ink: #e8eef8;
+    --muted: #8fa2c4;
+    --dim: #5f7299;
+    --line: #22335a;
+    --accent: #00d4ff;
+    --accent-hover: #00b8e6;
+    --accent-grad: linear-gradient(135deg, #00b8e6, #0077c2);
+    --sidebar: #070d19;
+    --sidebar-ink: #8fa2c4;
+    --danger: #ff4d4f;
+    --up: #12c47d;
+    --gold: #f5b942;
+    --radius: 10px;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif;
+    background: radial-gradient(1200px 600px at 50% -10%, var(--bg2) 0%, var(--bg) 60%) fixed, var(--bg);
+    color: var(--ink);
+    font-size: 15px;
+    line-height: 1.6;
+  }
+  .hidden { display: none !important; }
+  button { font-family: inherit; cursor: pointer; }
+  button:disabled { opacity: .55; cursor: not-allowed; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  /* ---------- 登录 ---------- */
+  #loginView {
+    min-height: 100dvh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+  }
+  .login-card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 36px 32px;
+    width: 100%;
+    max-width: 380px;
+  }
+  .login-card h1 { font-size: 22px; margin-bottom: 4px; display: flex; align-items: center; gap: 10px; }
+  .brand-logo { width: 30px; height: 30px; flex: 0 0 auto; display: inline-flex; }
+  .brand-logo img { width: 100%; height: 100%; display: block; object-fit: contain; border-radius: 7px; }
+  .login-card .sub { color: var(--muted); font-size: 13px; margin-bottom: 24px; }
+
+  .field { margin-bottom: 16px; }
+  .field label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 6px; }
+  .field input, .field select, .field textarea {
+    width: 100%;
+    min-height: 44px;
+    padding: 10px 12px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    font-size: 15px;
+    font-family: inherit;
+    background: var(--bg);
+    color: var(--ink);
+  }
+  .field input::placeholder, .field textarea::placeholder { color: var(--dim); }
+  .field select option { background: var(--panel); color: var(--ink); }
+  .field input:focus, .field select:focus, .field textarea:focus {
+    border-color: var(--accent);
+    outline: none;
+  }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 44px;
+    padding: 10px 18px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    font-size: 15px;
+    transition: background .15s ease-out, color .15s ease-out, border-color .15s ease-out;
+  }
+  .btn-primary { background: var(--accent-grad); border-color: transparent; color: #fff; }
+  .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
+  .btn-block { width: 100%; }
+  .btn-ghost { background: transparent; border-color: var(--line); color: var(--ink); }
+  .btn-ghost:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+  .btn-sm { min-height: 34px; padding: 5px 12px; font-size: 13px; border-radius: 6px; }
+
+  /* ---------- 主框架 ---------- */
+  #appView { display: flex; min-height: 100dvh; }
+  aside {
+    width: 208px;
+    flex-shrink: 0;
+    background: var(--sidebar);
+    color: var(--sidebar-ink);
+    display: flex;
+    flex-direction: column;
+    padding: 20px 12px;
+  }
+  .brand { color: #fff; font-size: 17px; font-weight: 600; padding: 6px 10px 20px; display: flex; align-items: center; gap: 9px; }
+  .brand span { color: var(--accent); }
+  .brand .brand-logo { width: 30px; height: 30px; }
+  nav { flex: 1; display: flex; flex-direction: column; gap: 4px; }
+  nav button {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    min-height: 44px;
+    padding: 10px 12px;
+    background: transparent;
+    border: none;
+    border-radius: 8px;
+    color: var(--sidebar-ink);
+    font-size: 14px;
+    text-align: left;
+    transition: background .15s ease-out, color .15s ease-out;
+  }
+  nav button:hover { background: rgba(255,255,255,.06); color: #fff; }
+  nav button.active { background: var(--accent-grad); color: #fff; }
+  nav button svg { width: 17px; height: 17px; flex-shrink: 0; }
+  .logout-btn {
+    min-height: 44px;
+    padding: 10px 12px;
+    background: transparent;
+    border: 1px solid rgba(255,255,255,.14);
+    border-radius: 8px;
+    color: var(--sidebar-ink);
+    font-size: 14px;
+    transition: color .15s ease-out, border-color .15s ease-out;
+  }
+  .logout-btn:hover { color: #fff; border-color: rgba(255,255,255,.4); }
+
+  main { flex: 1; min-width: 0; padding: 24px 28px 48px; }
+  .topbar {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 20px;
+    flex-wrap: wrap;
+  }
+  .topbar h2 { font-size: 20px; }
+  .topbar .who { color: var(--muted); font-size: 13px; }
+
+  /* ---------- 卡片 / 表格 ---------- */
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 14px; margin-bottom: 24px; }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 18px;
+  }
+  .card .num { font-size: 26px; font-weight: 650; margin-top: 4px; }
+  .card .label { color: var(--muted); font-size: 13px; }
+
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 20px;
+    margin-bottom: 20px;
+  }
+  .panel h3 { font-size: 16px; margin-bottom: 14px; display: flex; align-items: center; gap: 8px; }
+  .panel h3::before { content: ""; width: 3px; height: 15px; background: var(--accent); border-radius: 2px; }
+
+  .toolbar { display: flex; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; align-items: center; }
+  .toolbar input, .toolbar select {
+    min-height: 40px;
+    padding: 8px 12px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    font-size: 14px;
+    font-family: inherit;
+    background: var(--bg);
+    color: var(--ink);
+  }
+  .toolbar input::placeholder { color: var(--dim); }
+  .toolbar select option { background: var(--panel); color: var(--ink); }
+  .toolbar input { width: 240px; }
+
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; min-width: 640px; }
+  th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--line); font-size: 14px; white-space: nowrap; }
+  th { color: var(--muted); font-weight: 500; font-size: 13px; }
+  tr:last-child td { border-bottom: none; }
+  .empty { text-align: center; color: var(--muted); padding: 28px 0; }
+
+  .badge { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; }
+  .badge-green { background: rgba(18,196,125,.12); color: var(--up); border: 1px solid rgba(18,196,125,.35); }
+  .badge-gray { background: rgba(95,114,153,.18); color: var(--muted); border: 1px solid var(--line); }
+  .badge-orange { background: rgba(245,185,66,.12); color: var(--gold); border: 1px solid rgba(245,185,66,.35); }
+
+  .mono { font-family: ui-monospace, "SF Mono", Consolas, monospace; font-size: 13px; }
+
+  /* ---------- 弹窗 ---------- */
+  .modal-mask {
+    position: fixed;
+    inset: 0;
+    background: rgba(3, 7, 18, .72);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    z-index: 100;
+  }
+  .modal {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 26px;
+    width: 100%;
+    max-width: 420px;
+  }
+  .modal h3 { font-size: 17px; margin-bottom: 18px; }
+  .modal.modal-wide { max-width: 640px; max-height: 90dvh; overflow-y: auto; }
+  .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 14px; }
+  .field-help { color: var(--muted); font-size: 12px; margin-top: 4px; }
+  .plan-actions { display: flex; gap: 6px; }
+  .modal-actions { display: flex; gap: 10px; justify-content: flex-end; margin-top: 8px; }
+
+  /* ---------- Toast ---------- */
+  #toast {
+    position: fixed;
+    left: 50%;
+    bottom: 36px;
+    transform: translateX(-50%) translateY(12px);
+    background: var(--panel2);
+    color: var(--ink);
+    border: 1px solid var(--line);
+    padding: 10px 20px;
+    border-radius: 8px;
+    font-size: 14px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity .2s ease-out, transform .2s ease-out;
+    z-index: 200;
+    max-width: 90vw;
+  }
+  #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  #toast.err { background: var(--danger); }
+
+  /* ---------- 移动端兜底 ---------- */
+  @media (max-width: 768px) {
+    #appView { flex-direction: column; }
+    aside { width: 100%; flex-direction: row; align-items: center; padding: 10px 12px; gap: 8px; overflow-x: auto; }
+    .brand { padding: 0 8px 0 0; white-space: nowrap; }
+    nav { flex-direction: row; flex: initial; }
+    nav button { width: auto; white-space: nowrap; min-height: 40px; }
+    main { padding: 16px 14px 40px; }
+    .toolbar input { width: 100%; }
+  }
+</style>
+</head>
+<body>
+
+<!-- ============ 登录视图 ============ -->
+<div id="loginView">
+  <form class="login-card" id="loginForm">
+    <h1><span class="brand-logo"><img src="/static/xcat_logo.png?v=8" alt="XCAT"></span>XCAT 管理后台</h1>
+    <p class="sub">仅限管理员登录</p>
+    <div class="field">
+      <label for="loginUsername">管理员账号</label>
+      <input id="loginUsername" type="text" maxlength="64" required autocomplete="username" placeholder="管理员用户名">
+    </div>
+    <div class="field">
+      <label for="loginPassword">密码</label>
+      <input id="loginPassword" type="password" required autocomplete="current-password" placeholder="请输入密码">
+    </div>
+    <button class="btn btn-primary btn-block" id="loginBtn" type="submit">登 录</button>
+  </form>
+</div>
+
+<!-- ============ 主界面 ============ -->
+<div id="appView" class="hidden">
+  <aside>
+    <div class="brand"><span class="brand-logo"><img src="/static/xcat_logo.png?v=8" alt="XCAT"></span>XCAT<span>·</span>后台</div>
+    <nav>
+      <button data-page="overview" class="active">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>
+        概览
+      </button>
+      <button data-page="users">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.5-6 8-6s8 2 8 6"/></svg>
+        用户
+      </button>
+      <button data-page="plans">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 5h16M4 12h16M4 19h16"/></svg>
+        套餐管理
+      </button>
+      <button data-page="orders">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 3h12v18l-3-2-3 2-3-2-3 2z"/><path d="M9 8h6M9 12h6"/></svg>
+        订单
+      </button>
+      <button data-page="audit">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg>
+        审计日志
+      </button>
+    </nav>
+    <button class="logout-btn" id="logoutBtn">退出登录</button>
+  </aside>
+
+  <main>
+    <div class="topbar">
+      <h2 id="pageTitle">概览</h2>
+      <span class="who" id="whoAmI"></span>
+    </div>
+
+    <!-- 概览 -->
+    <section id="page-overview">
+      <div class="cards">
+        <div class="card"><div class="label">注册用户</div><div class="num" id="statUsers">-</div></div>
+        <div class="card"><div class="label">生效中订阅</div><div class="num" id="statSubs">-</div></div>
+        <div class="card"><div class="label">订单总数 / 已支付</div><div class="num" id="statOrders">-</div></div>
+        <div class="card"><div class="label">累计收款 (USDT)</div><div class="num" id="statRevenue">-</div></div>
+      </div>
+
+      <div class="panel">
+        <h3>快捷开通 / 续期</h3>
+        <form id="quickGrantForm">
+          <div class="field">
+            <label for="qgEmail">用户邮箱</label>
+            <input id="qgEmail" type="email" required placeholder="user@example.com">
+          </div>
+          <div class="field">
+            <label for="qgPlan">套餐</label>
+            <select id="qgPlan" required></select>
+          </div>
+          <div class="field">
+            <label for="qgNote">备注（可选）</label>
+            <input id="qgNote" type="text" maxlength="200" placeholder="例如：微信已收款">
+          </div>
+          <button class="btn btn-primary" id="qgBtn" type="submit">确认开通</button>
+        </form>
+      </div>
+    </section>
+
+    <!-- 用户 -->
+    <section id="page-users" class="hidden">
+      <div class="panel">
+        <div class="toolbar">
+          <input id="userKeyword" type="text" maxlength="50" placeholder="搜索邮箱或昵称">
+          <button class="btn btn-primary btn-sm" id="userSearchBtn" type="button">搜索</button>
+          <button class="btn btn-ghost btn-sm" id="userRefreshBtn" type="button">刷新</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr>
+              <th>ID</th><th>邮箱</th><th>昵称</th><th>订阅状态</th><th>套餐</th><th>到期时间</th><th>剩余</th><th>注册时间</th><th>操作</th>
+            </tr></thead>
+            <tbody id="userRows"><tr><td colspan="9" class="empty">加载中…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 套餐管理 -->
+    <section id="page-plans" class="hidden">
+      <div class="panel">
+        <div class="toolbar">
+          <button class="btn btn-primary btn-sm" id="planCreateBtn" type="button">新增套餐</button>
+          <button class="btn btn-ghost btn-sm" id="planRefreshBtn" type="button">刷新</button>
+          <span class="field-help">套餐价格、期限和额度由运营配置；新建套餐默认下架。</span>
+        </div>
+        <div class="table-wrap"><table>
+          <thead><tr><th>套餐代码</th><th>名称</th><th>价格 (USDT)</th><th>天数</th><th>账户额度</th><th>信号源额度</th><th>设备额度</th><th>状态</th><th>操作</th></tr></thead>
+          <tbody id="planRows"><tr><td colspan="9" class="empty">加载中…</td></tr></tbody>
+        </table></div>
+      </div>
+    </section>
+
+    <!-- 订单 -->
+    <section id="page-orders" class="hidden">
+      <div class="panel">
+        <div class="toolbar">
+          <select id="orderStatus">
+            <option value="">全部状态</option>
+            <option value="paid">已支付</option>
+            <option value="pending">待支付</option>
+          </select>
+          <button class="btn btn-ghost btn-sm" id="orderRefreshBtn" type="button">刷新</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr>
+              <th>订单号</th><th>用户邮箱</th><th>套餐</th><th>金额 (USDT)</th><th>状态</th><th>备注</th><th>创建时间</th><th>详情</th>
+            </tr></thead>
+            <tbody id="orderRows"><tr><td colspan="8" class="empty">加载中…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 审计日志 -->
+    <section id="page-audit" class="hidden">
+      <div class="panel">
+        <div class="toolbar">
+          <button class="btn btn-ghost btn-sm" id="auditRefreshBtn" type="button">刷新</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr>
+              <th>时间</th><th>操作</th><th>对象</th><th>详情</th><th>IP</th>
+            </tr></thead>
+            <tbody id="auditRows"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- ============ 套餐编辑弹窗 ============ -->
+<div id="planModal" class="modal-mask hidden">
+  <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="planModalTitle">
+    <h3 id="planModalTitle">新增套餐</h3>
+    <form id="planForm">
+      <div class="form-grid">
+        <div class="field"><label for="planCode">套餐代码</label><input id="planCode" minlength="2" maxlength="64" pattern="[A-Za-z0-9_-]+" required placeholder="例如 starter_monthly"><div class="field-help">创建后不可修改。</div></div>
+        <div class="field"><label for="planName">套餐名称</label><input id="planName" maxlength="128" required></div>
+        <div class="field"><label for="planPrice">价格 (USDT)</label><input id="planPrice" type="number" min="0" step="0.01" required></div>
+        <div class="field"><label for="planDays">有效天数</label><input id="planDays" type="number" min="1" step="1" required></div>
+        <div class="field"><label for="planAccounts">MT4/MT5 账户额度</label><input id="planAccounts" type="number" min="0" step="1" value="0" required></div>
+        <div class="field"><label for="planSources">信号源订阅额度</label><input id="planSources" type="number" min="0" step="1" value="0" required></div>
+        <div class="field"><label for="planDevices">设备额度</label><input id="planDevices" type="number" min="0" step="1" value="0" required></div>
+        <div class="field"><label for="planListed">上架状态</label><select id="planListed"><option value="false">下架</option><option value="true">上架</option></select></div>
+      </div>
+      <div class="modal-actions"><button class="btn btn-ghost" id="planCancel" type="button">取消</button><button class="btn btn-primary" id="planSubmit" type="submit">保存套餐</button></div>
+    </form>
+  </div>
+</div>
+
+<!-- ============ 订单详情弹窗 ============ -->
+<div id="orderDetailModal" class="modal-mask hidden">
+  <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="orderDetailTitle">
+    <h3 id="orderDetailTitle">订单详情</h3>
+    <div class="form-grid">
+      <div class="field"><label>订单号</label><div id="odOrderNo" class="mono"></div></div>
+      <div class="field"><label>会员邮箱</label><div id="odEmail"></div></div>
+      <div class="field"><label>套餐</label><div id="odPlan"></div></div>
+      <div class="field"><label>订单金额</label><div id="odAmount"></div></div>
+      <div class="field"><label>订单状态</label><div id="odOrderStatus"></div></div>
+      <div class="field"><label>创建时间</label><div id="odCreated"></div></div>
+      <div class="field"><label>支付确认时间</label><div id="odPaidAt"></div></div>
+      <div class="field"><label>备注</label><div id="odNote"></div></div>
+    </div>
+    <div class="panel" style="margin-top:8px">
+      <h3>链上支付信息</h3>
+      <div class="field-help">独立收款地址、交易证据、确认数、Gas 补给和归集记录将在支付服务接入后展示。本页面不会把订单状态推断为链上到账状态。</div>
+      <div class="field"><label>支付意图</label><div>尚未接入</div></div>
+      <div class="field"><label>归集状态</label><div>尚未接入</div></div>
+    </div>
+    <div class="modal-actions"><button class="btn btn-ghost" id="orderDetailClose" type="button">关闭</button></div>
+  </div>
+</div>
+
+<!-- ============ 开通/续期弹窗 ============ -->
+<div id="grantModal" class="modal-mask hidden">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="grantTitle">
+    <h3 id="grantTitle">开通 / 续期会员</h3>
+    <form id="grantForm">
+      <div class="field">
+        <label for="gmEmail">用户邮箱</label>
+        <input id="gmEmail" type="email" required>
+      </div>
+      <div class="field">
+        <label for="gmPlan">套餐</label>
+        <select id="gmPlan" required></select>
+      </div>
+      <div class="field">
+        <label for="gmNote">备注（可选）</label>
+        <input id="gmNote" type="text" maxlength="200" placeholder="例如：微信已收款">
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" id="gmCancel" type="button">取消</button>
+        <button class="btn btn-primary" id="gmSubmit" type="submit">确认开通</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+(function () {
+  "use strict";
+  var $ = function (s, r) { return (r || document).querySelector(s); };
+
+  var state = {
+    token: localStorage.getItem("xcat_admin_token") || "",
+    username: localStorage.getItem("xcat_admin_username") || "",
+    role: "",
+    plans: [],
+    adminPlans: [],
+    editingPlanId: null,
+    orderRows: [],
+    page: "overview"
+  };
+
+  var PAGE_TITLES = { overview: "概览", users: "用户管理", plans: "套餐管理", orders: "订单管理", audit: "审计日志" };
+
+  /* ---------- 工具 ---------- */
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+  function pad(n) { return n < 10 ? "0" + n : "" + n; }
+  function fmtTime(iso) {
+    if (!iso) return "—";
+    var d = new Date(iso);
+    if (isNaN(d)) return "—";
+    return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) +
+           " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
+  }
+  var toastTimer = null;
+  function toast(msg, isErr) {
+    var t = $("#toast");
+    t.textContent = msg;
+    t.className = "show" + (isErr ? " err" : "");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { t.className = ""; }, 3200);
+  }
+
+  /* ---------- API ---------- */
+  async function api(path, opts) {
+    opts = opts || {};
+    var headers = {};
+    if (state.token) headers["Authorization"] = "Bearer " + state.token;
+    if (opts.body) headers["Content-Type"] = "application/json";
+    var r = await fetch(path, {
+      method: opts.method || "GET",
+      headers: headers,
+      body: opts.body ? JSON.stringify(opts.body) : undefined
+    });
+    if (r.status === 401) {
+      doLogout("登录已过期，请重新登录");
+      throw new Error("401");
+    }
+    var data = await r.json().catch(function () { return {}; });
+    if (!r.ok) {
+      toast(typeof data.detail === "string" ? data.detail : ("请求失败 " + r.status), true);
+      throw new Error("" + r.status);
+    }
+    return data;
+  }
+
+  /* ---------- 登录 / 退出 ---------- */
+  function doLogout(msg) {
+    state.token = "";
+    state.username = "";
+    state.role = "";
+    localStorage.removeItem("xcat_admin_token");
+    localStorage.removeItem("xcat_admin_email");
+    localStorage.removeItem("xcat_admin_username");
+    $("#appView").classList.add("hidden");
+    $("#loginView").classList.remove("hidden");
+    if (msg) toast(msg);
+  }
+
+  $("#loginForm").addEventListener("submit", async function (e) {
+    e.preventDefault();
+    var btn = $("#loginBtn");
+    btn.disabled = true;
+    btn.textContent = "登录中…";
+    try {
+      var r = await fetch("/api/admin-auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: $("#loginUsername").value.trim(), password: $("#loginPassword").value })
+      });
+      var data = await r.json().catch(function () { return {}; });
+      if (!r.ok) {
+        toast(typeof data.detail === "string" ? data.detail : "登录失败", true);
+        return;
+      }
+      state.token = data.access_token;
+      var me = await api("/api/admin-auth/me");
+      state.username = me.username;
+      state.role = me.role;
+      localStorage.setItem("xcat_admin_token", state.token);
+      localStorage.setItem("xcat_admin_username", state.username);
+      enterApp();
+      toast("登录成功");
+    } catch (err) {
+      if (err.message !== "401") toast("网络错误，请稍后再试", true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "登 录";
+    }
+  });
+
+  $("#logoutBtn").addEventListener("click", function () { doLogout("已退出登录"); });
+
+  function enterApp() {
+    var pagesByRole = {
+      super_admin: ["overview", "users", "plans", "orders", "audit"],
+      operator: ["users"],
+      finance: ["overview", "orders"]
+    };
+    var allowed = pagesByRole[state.role] || [];
+    $("#loginView").classList.add("hidden");
+    $("#appView").classList.remove("hidden");
+    $("#whoAmI").textContent = "当前管理员：" + state.username + " · " + state.role;
+    document.querySelectorAll("nav button[data-page]").forEach(function (button) {
+      button.classList.toggle("hidden", allowed.indexOf(button.dataset.page) < 0);
+    });
+    var grantPanel = $("#quickGrantForm").closest(".panel");
+    if (grantPanel) grantPanel.classList.toggle("hidden", state.role === "finance");
+    navTo(allowed.indexOf("overview") >= 0 ? "overview" : (allowed[0] || "users"));
+  }
+
+  /* ---------- 页面切换 ---------- */
+  function navTo(page) {
+    var pagesByRole = { super_admin: ["overview", "users", "plans", "orders", "audit"], operator: ["users"], finance: ["overview", "orders"] };
+    if ((pagesByRole[state.role] || []).indexOf(page) < 0) return;
+    state.page = page;
+    document.querySelectorAll("nav button[data-page]").forEach(function (b) {
+      b.classList.toggle("active", b.dataset.page === page);
+    });
+    ["overview", "users", "plans", "orders", "audit"].forEach(function (p) {
+      $("#page-" + p).classList.toggle("hidden", p !== page);
+    });
+    $("#pageTitle").textContent = PAGE_TITLES[page];
+    if (page === "overview") loadOverview();
+    if (page === "users") loadUsers();
+    if (page === "plans") loadAdminPlans();
+    if (page === "orders") loadOrders();
+    if (page === "audit") loadAudit();
+  }
+  document.querySelectorAll("nav button[data-page]").forEach(function (b) {
+    b.addEventListener("click", function () { navTo(b.dataset.page); });
+  });
+
+  /* ---------- 套餐下拉 ---------- */
+  async function ensurePlans() {
+    if (state.plans.length) return;
+    state.plans = await api("/api/plans");
+    var html = state.plans.map(function (p) {
+      return '<option value="' + p.id + '">' + esc(p.name) + " · " + p.duration_days +
+             "天 · " + p.price_usdt + ' USDT</option>';
+    }).join("");
+    $("#qgPlan").innerHTML = html;
+    $("#gmPlan").innerHTML = html;
+  }
+
+  /* ---------- 开通/续期（通用） ---------- */
+  async function doGrant(email, planId, note, btn) {
+    btn.disabled = true;
+    var oldText = btn.textContent;
+    btn.textContent = "提交中…";
+    try {
+      var r = await api("/api/admin/grant", {
+        method: "POST",
+        body: { email: email, plan_id: Number(planId), note: note }
+      });
+      toast("开通成功，到期时间 " + fmtTime(r.expires_at));
+      closeGrantModal();
+      if (state.page === "overview") loadOverview();
+      if (state.page === "users") loadUsers();
+      return true;
+    } catch (err) {
+      return false;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = oldText;
+    }
+  }
+
+  $("#quickGrantForm").addEventListener("focusin", function () { ensurePlans().catch(function () {}); });
+  $("#quickGrantForm").addEventListener("submit", async function (e) {
+    e.preventDefault();
+    var ok = await doGrant($("#qgEmail").value.trim(), $("#qgPlan").value, $("#qgNote").value.trim(), $("#qgBtn"));
+    if (ok) { $("#qgEmail").value = ""; $("#qgNote").value = ""; }
+  });
+
+  /* ---------- 弹窗 ---------- */
+  function openGrantModal(email) {
+    $("#gmEmail").value = email || "";
+    $("#gmNote").value = "";
+    $("#grantModal").classList.remove("hidden");
+    ensurePlans().catch(function () {});
+    (email ? $("#gmPlan") : $("#gmEmail")).focus();
+  }
+  function closeGrantModal() { $("#grantModal").classList.add("hidden"); }
+  $("#gmCancel").addEventListener("click", closeGrantModal);
+  $("#grantModal").addEventListener("click", function (e) {
+    if (e.target === this) closeGrantModal();
+  });
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape" && !$("#grantModal").classList.contains("hidden")) closeGrantModal();
+  });
+  $("#grantForm").addEventListener("submit", async function (e) {
+    e.preventDefault();
+    await doGrant($("#gmEmail").value.trim(), $("#gmPlan").value, $("#gmNote").value.trim(), $("#gmSubmit"));
+  });
+
+
+  /* ---------- 套餐管理：仅超级管理员 ---------- */
+  function planBadge(listed) {
+    return listed ? '<span class="badge badge-green">上架中</span>' : '<span class="badge badge-gray">已下架</span>';
+  }
+  async function loadAdminPlans() {
+    var tbody = $("#planRows");
+    tbody.innerHTML = '<tr><td colspan="9" class="empty">加载中…</td></tr>';
+    try {
+      state.adminPlans = await api("/api/admin/plans");
+      if (!state.adminPlans.length) {
+        tbody.innerHTML = '<tr><td colspan="9" class="empty">暂无套餐，请新增套餐并填写已确认的运营参数。</td></tr>';
+        return;
+      }
+      tbody.innerHTML = state.adminPlans.map(function (p) {
+        return '<tr><td class="mono">' + esc(p.code) + '</td><td>' + esc(p.name) +
+          '</td><td>' + Number(p.price_usdt).toFixed(2) + '</td><td>' + p.duration_days +
+          '</td><td>' + p.quota_accounts + '</td><td>' + p.quota_sources + '</td><td>' +
+          p.quota_devices + '</td><td>' + planBadge(p.is_listed) + '</td><td><div class="plan-actions">' +
+          '<button class="btn btn-ghost btn-sm plan-edit" data-id="' + p.id + '" type="button">编辑</button>' +
+          '<button class="btn btn-ghost btn-sm plan-toggle" data-id="' + p.id + '" type="button">' +
+          (p.is_listed ? '下架' : '上架') + '</button></div></td></tr>';
+      }).join("");
+      tbody.querySelectorAll(".plan-edit").forEach(function (b) {
+        b.addEventListener("click", function () { openPlanModal(Number(b.dataset.id)); });
+      });
+      tbody.querySelectorAll(".plan-toggle").forEach(function (b) {
+        b.addEventListener("click", async function () {
+          var p = state.adminPlans.find(function (x) { return x.id === Number(b.dataset.id); });
+          if (!p) return;
+          var next = !p.is_listed;
+          if (!window.confirm((next ? "确认上架" : "确认下架") + "套餐“" + p.name + "”？")) return;
+          b.disabled = true;
+          try {
+            await api("/api/admin/plans/" + p.id, { method: "PATCH", body: { is_listed: next } });
+            toast(next ? "套餐已上架" : "套餐已下架");
+            await loadAdminPlans();
+            state.plans = [];
+          } catch (err) { b.disabled = false; }
+        });
+      });
+    } catch (err) {
+      tbody.innerHTML = '<tr><td colspan="9" class="empty">加载失败，请刷新重试</td></tr>';
+    }
+  }
+  function openPlanModal(planId) {
+    state.editingPlanId = planId || null;
+    var p = planId ? state.adminPlans.find(function (x) { return x.id === planId; }) : null;
+    $("#planModalTitle").textContent = p ? "编辑套餐" : "新增套餐";
+    $("#planCode").value = p ? p.code : "";
+    $("#planCode").disabled = !!p;
+    $("#planName").value = p ? p.name : "";
+    $("#planPrice").value = p ? Number(p.price_usdt).toFixed(2) : "";
+    $("#planDays").value = p ? p.duration_days : "";
+    $("#planAccounts").value = p ? p.quota_accounts : 0;
+    $("#planSources").value = p ? p.quota_sources : 0;
+    $("#planDevices").value = p ? p.quota_devices : 0;
+    $("#planListed").value = p && p.is_listed ? "true" : "false";
+    $("#planModal").classList.remove("hidden");
+    $("#planName").focus();
+  }
+  function closePlanModal() {
+    $("#planModal").classList.add("hidden");
+    state.editingPlanId = null;
+    $("#planCode").disabled = false;
+  }
+  $("#planCreateBtn").addEventListener("click", function () { openPlanModal(null); });
+  $("#planRefreshBtn").addEventListener("click", loadAdminPlans);
+  $("#planCancel").addEventListener("click", closePlanModal);
+  $("#planModal").addEventListener("click", function (e) { if (e.target === this) closePlanModal(); });
+  $("#planForm").addEventListener("submit", async function (e) {
+    e.preventDefault();
+    var payload = {
+      name: $("#planName").value.trim(),
+      duration_days: Number($("#planDays").value),
+      price_usdt: $("#planPrice").value,
+      quota_accounts: Number($("#planAccounts").value),
+      quota_sources: Number($("#planSources").value),
+      quota_devices: Number($("#planDevices").value),
+      is_listed: $("#planListed").value === "true"
+    };
+    if (!state.editingPlanId) payload.code = $("#planCode").value.trim().toLowerCase();
+    var btn = $("#planSubmit");
+    btn.disabled = true;
+    try {
+      await api(state.editingPlanId ? "/api/admin/plans/" + state.editingPlanId : "/api/admin/plans", {
+        method: state.editingPlanId ? "PATCH" : "POST", body: payload
+      });
+      toast(state.editingPlanId ? "套餐修改成功" : "套餐创建成功");
+      closePlanModal();
+      state.plans = [];
+      await loadAdminPlans();
+    } catch (err) {
+      // API 层已显示错误
+    } finally { btn.disabled = false; }
+  });
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape" && !$("#planModal").classList.contains("hidden")) closePlanModal();
+    if (e.key === "Escape" && !$("#orderDetailModal").classList.contains("hidden")) closeAdminOrderDetail();
+  });
+
+  /* ---------- 概览 ---------- */
+  async function loadOverview() {
+    try {
+      var s = await api("/api/admin/stats");
+      $("#statUsers").textContent = s.total_users;
+      $("#statSubs").textContent = s.active_subscriptions;
+      $("#statOrders").textContent = s.total_orders + " / " + s.paid_orders;
+      $("#statRevenue").textContent = s.revenue_usdt.toFixed(2);
+    } catch (err) { /* toast 已提示 */ }
+  }
+
+  /* ---------- 用户 ---------- */
+  function subBadge(st) {
+    if (st === "active") return '<span class="badge badge-green">生效中</span>';
+    if (st === "expired") return '<span class="badge badge-gray">已过期</span>';
+    return '<span class="badge badge-gray">未开通</span>';
+  }
+  async function loadUsers() {
+    var tbody = $("#userRows");
+    tbody.innerHTML = '<tr><td colspan="9" class="empty">加载中…</td></tr>';
+    try {
+      var kw = $("#userKeyword").value.trim();
+      var list = await api("/api/admin/users" + (kw ? "?keyword=" + encodeURIComponent(kw) : ""));
+      if (!list.length) {
+        tbody.innerHTML = '<tr><td colspan="9" class="empty">暂无用户</td></tr>';
+        return;
+      }
+      tbody.innerHTML = list.map(function (u) {
+        return "<tr>" +
+          "<td>" + u.id + "</td>" +
+          "<td>" + esc(u.email) + "</td>" +
+          "<td>" + esc(u.nickname || "—") + "</td>" +
+          "<td>" + subBadge(u.sub_status) + "</td>" +
+          "<td>" + esc(u.sub_plan_name || "—") + "</td>" +
+          "<td>" + fmtTime(u.sub_expires_at) + "</td>" +
+          "<td>" + (u.sub_status === "active" ? u.days_remaining + " 天" : "—") + "</td>" +
+          "<td>" + fmtTime(u.created_at) + "</td>" +
+          '<td><button class="btn btn-ghost btn-sm grant-btn" data-email="' + esc(u.email) + '" type="button">开通/续期</button></td>' +
+          "</tr>";
+      }).join("");
+      tbody.querySelectorAll(".grant-btn").forEach(function (b) {
+        b.addEventListener("click", function () { openGrantModal(b.dataset.email); });
+      });
+    } catch (err) {
+      tbody.innerHTML = '<tr><td colspan="9" class="empty">加载失败，请点刷新重试</td></tr>';
+    }
+  }
+  $("#userSearchBtn").addEventListener("click", loadUsers);
+  $("#userRefreshBtn").addEventListener("click", loadUsers);
+  $("#userKeyword").addEventListener("keydown", function (e) {
+    if (e.key === "Enter") loadUsers();
+  });
+
+  /* ---------- 订单 ---------- */
+  function orderBadge(st) {
+    if (st === "paid") return '<span class="badge badge-green">已支付</span>';
+    if (st === "pending") return '<span class="badge badge-orange">待支付</span>';
+    return '<span class="badge badge-gray">' + esc(st) + "</span>";
+  }
+  async function loadOrders() {
+    var tbody = $("#orderRows");
+    tbody.innerHTML = '<tr><td colspan="8" class="empty">加载中…</td></tr>';
+    try {
+      var st = $("#orderStatus").value;
+      var list = await api("/api/admin/orders" + (st ? "?status=" + encodeURIComponent(st) : ""));
+      state.orderRows = list;
+      if (!list.length) {
+        tbody.innerHTML = '<tr><td colspan="8" class="empty">暂无订单</td></tr>';
+        return;
+      }
+      tbody.innerHTML = list.map(function (o, i) {
+        return "<tr>" +
+          '<td class="mono">' + esc(o.order_no) + "</td>" +
+          "<td>" + esc(o.user_email) + "</td>" +
+          "<td>" + esc(o.plan_name) + "</td>" +
+          "<td>" + Number(o.price_usdt).toFixed(2) + "</td>" +
+          "<td>" + orderBadge(o.status) + "</td>" +
+          "<td>" + esc(o.note || "—") + "</td>" +
+          "<td>" + fmtTime(o.created_at) + "</td>" +
+          '<td><button class="btn btn-ghost btn-sm order-view" data-index="' + i + '" type="button">查看</button></td>' +
+          "</tr>";
+      }).join("");
+      tbody.querySelectorAll(".order-view").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          var o = state.orderRows[Number(btn.dataset.index)];
+          if (o) showAdminOrderDetail(o);
+        });
+      });
+    } catch (err) {
+      tbody.innerHTML = '<tr><td colspan="8" class="empty">加载失败，请点刷新重试</td></tr>';
+    }
+  }
+  function showAdminOrderDetail(o) {
+    $("#odOrderNo").textContent = o.order_no || "—";
+    $("#odEmail").textContent = o.user_email || "—";
+    $("#odPlan").textContent = o.plan_name || "—";
+    $("#odAmount").textContent = Number(o.price_usdt || 0).toFixed(2) + " USDT";
+    $("#odOrderStatus").textContent = ({pending:"待支付",paid:"已支付",refunded:"已退款",payment_revoked:"支付已撤销"})[o.status] || o.status;
+    $("#odCreated").textContent = fmtTime(o.created_at);
+    $("#odPaidAt").textContent = fmtTime(o.paid_at);
+    $("#odNote").textContent = o.note || "—";
+    $("#orderDetailModal").classList.remove("hidden");
+  }
+  function closeAdminOrderDetail() { $("#orderDetailModal").classList.add("hidden"); }
+  $("#orderDetailClose").addEventListener("click", closeAdminOrderDetail);
+  $("#orderDetailModal").addEventListener("click", function (e) { if (e.target === this) closeAdminOrderDetail(); });
+  $("#orderRefreshBtn").addEventListener("click", loadOrders);
+  $("#orderStatus").addEventListener("change", loadOrders);
+
+  /* ---------- 审计日志 ---------- */
+  async function loadAudit() {
+    var tbody = $("#auditRows");
+    tbody.innerHTML = '<tr><td colspan="5" class="empty">加载中…</td></tr>';
+    try {
+      var list = await api("/api/admin/audit-logs");
+      if (!list.length) {
+        tbody.innerHTML = '<tr><td colspan="5" class="empty">暂无日志</td></tr>';
+        return;
+      }
+      tbody.innerHTML = list.map(function (l) {
+        return "<tr>" +
+          "<td>" + fmtTime(l.created_at) + "</td>" +
+          "<td>" + esc(l.action_type) + "</td>" +
+          "<td>" + esc(l.payload && l.payload.target) + "</td>" +
+          "<td>" + esc(l.payload && l.payload.detail) + "</td>" +
+          '<td class="mono">' + esc(l.ip_address) + "</td>" +
+          "</tr>";
+      }).join("");
+    } catch (err) {
+      tbody.innerHTML = '<tr><td colspan="5" class="empty">加载失败，请点刷新重试</td></tr>';
+    }
+  }
+  $("#auditRefreshBtn").addEventListener("click", loadAudit);
+
+  /* ---------- 启动：有 token 直接进 ---------- */
+  if (state.token) {
+    api("/api/admin-auth/me").then(function (me) {
+      state.username = me.username;
+      state.role = me.role;
+      localStorage.setItem("xcat_admin_username", me.username);
+      enterApp();
+    }).catch(function () { /* 401 已处理 */ });
+  }
+})();
+</script>
+</body>
+</html>

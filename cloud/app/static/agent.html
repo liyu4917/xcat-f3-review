@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>代理中心 · XCAT</title>
+<link rel="stylesheet" href="/static/site.css?v=8">
+</head>
+<body data-nav="me">
+<div class="app">
+  <div id="topbar"></div>
+  <div id="desktopnav"></div>
+  <div class="wrap">
+    <div id="gate" style="display:none" class="card">
+      <div class="empty"><div class="ic">🔒</div><div>请先登录会员</div>
+      <a class="btn btn-primary" href="/login" style="margin-top:14px">前往登录</a></div>
+    </div>
+    <div id="content" style="display:none">
+      <div class="sec-h"><h2>代理中心</h2><span class="muted" style="font-size:12px">预留功能</span></div>
+      <div id="notAgent" class="card" style="display:none">
+        <div class="empty"><div class="ic">🤝</div><div>你还不是代理</div>
+        <div class="muted" style="font-size:12px;margin-top:6px">代理身份由后台授予，开通后可生成邀请链接并获取佣金</div></div>
+      </div>
+      <div id="isAgent" style="display:none">
+        <div class="card">
+          <div class="muted" style="font-size:12px;margin-bottom:8px">我的邀请链接</div>
+          <div class="addr" id="inviteLink">—</div>
+          <button class="btn btn-ghost btn-sm" id="copyLink" style="margin-top:10px">复制邀请链接</button>
+        </div>
+        <div class="grid" style="grid-template-columns:repeat(3,1fr);margin-top:12px">
+          <div class="cell"><div class="lb">邀请注册</div><div style="font-size:20px;font-weight:800" id="cReg">0</div></div>
+          <div class="cell"><div class="lb">已订阅</div><div style="font-size:20px;font-weight:800" id="cSub">0</div></div>
+          <div class="cell"><div class="lb">累计佣金</div><div style="font-size:20px;font-weight:800" class="c-up" id="cAmt">0 USDT</div></div>
+        </div>
+        <div class="card" style="margin-top:12px">
+          <div class="muted" style="font-size:12px;margin-bottom:8px">佣金明细</div>
+          <div class="notice">佣金功能将在支付上线后启用。支付接通后，被邀请人每笔成功订单将自动记佣，可在此查看与结算。</div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div id="tabbar"></div>
+</div>
+<script src="/static/site.js?v=8"></script>
+<script>
+(async function(){
+  if(!XCAT.token()){ document.getElementById('gate').style.display='block'; return; }
+  document.getElementById('content').style.display='block';
+  const r = await XCAT.api('/api/agent/summary');
+  if(!r.ok || !r.data || !r.data.is_agent){
+    document.getElementById('notAgent').style.display='block'; return;
+  }
+  document.getElementById('isAgent').style.display='block';
+  const d = r.data;
+  document.getElementById('inviteLink').textContent = d.invite_url || ('https://new.xcatfx.com/register?ref='+(d.invite_code||''));
+  document.getElementById('cReg').textContent = d.invited_count||0;
+  document.getElementById('cSub').textContent = d.subscribed_count||0;
+  document.getElementById('cAmt').textContent = XCAT.money(d.total_commission||0)+' USDT';
+  document.getElementById('copyLink').onclick = ()=>{
+    const t = document.getElementById('inviteLink').textContent;
+    if(navigator.clipboard) navigator.clipboard.writeText(t);
+  };
+})();
+</script>
+</body>
+</html>

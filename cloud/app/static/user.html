@@ -1,0 +1,749 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>XCAT 会员中心</title>
+<style>
+  :root {
+    /* 与收益页 signal_detail.html 同一套深空蓝配色 */
+    --bg: #0a1020;
+    --bg2: #16264a;
+    --panel: #111c33;
+    --panel2: #15223d;
+    --ink: #e8eef8;
+    --muted: #8fa2c4;
+    --dim: #5f7299;
+    --line: #22335a;
+    --accent: #00d4ff;
+    --accent-hover: #00b8e6;
+    --accent-grad: linear-gradient(135deg, #00b8e6, #0077c2);
+    --danger: #ff4d4f;
+    --up: #12c47d;
+    --gold: #f5b942;
+    --radius: 12px;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif;
+    background: radial-gradient(1200px 600px at 50% -10%, var(--bg2) 0%, var(--bg) 60%) fixed, var(--bg);
+    color: var(--ink);
+    font-size: 16px;
+    line-height: 1.6;
+  }
+  .hidden { display: none !important; }
+  button { font-family: inherit; cursor: pointer; }
+  button:disabled { opacity: .55; cursor: not-allowed; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  .wrap { max-width: 460px; margin: 0 auto; padding: 28px 16px 60px; min-height: 100dvh; }
+  .brand { text-align: center; margin-bottom: 24px; }
+  .brand h1 { font-size: 22px; display: inline-flex; align-items: center; gap: 10px; }
+  .brand .brand-logo { width: 34px; height: 34px; flex: 0 0 auto; display: inline-flex; }
+  .brand .brand-logo img { width: 100%; height: 100%; display: block; object-fit: contain; border-radius: 7px; }
+  .brand p { color: var(--muted); font-size: 13px; margin-top: 2px; }
+
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 20px;
+    margin-bottom: 16px;
+  }
+  .panel h3 { font-size: 16px; margin-bottom: 12px; display: flex; align-items: center; gap: 8px; }
+  .panel h3::before { content: ""; width: 3px; height: 15px; background: var(--accent); border-radius: 2px; }
+
+  .tabs { display: flex; gap: 8px; margin-bottom: 16px; }
+  .tabs button {
+    flex: 1;
+    min-height: 44px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--panel2);
+    font-size: 15px;
+    color: var(--muted);
+    transition: all .15s ease-out;
+  }
+  .tabs button.active { background: var(--accent-grad); border-color: transparent; color: #fff; }
+
+  .field { margin-bottom: 14px; }
+  .field label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 6px; }
+  .field input {
+    width: 100%;
+    min-height: 46px;
+    padding: 10px 12px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    font-size: 16px;
+    font-family: inherit;
+    background: var(--bg);
+    color: var(--ink);
+  }
+  .field input::placeholder { color: var(--dim); }
+  .field input:focus { border-color: var(--accent); outline: none; }
+  .code-row { display: flex; gap: 8px; }
+  .code-row input { flex: 1; }
+  .code-row button {
+    flex-shrink: 0;
+    min-height: 46px;
+    padding: 0 14px;
+    border: 1px solid var(--accent);
+    border-radius: 8px;
+    background: transparent;
+    color: var(--accent);
+    font-size: 14px;
+    white-space: nowrap;
+    transition: all .15s ease-out;
+  }
+  .code-row button:hover:not(:disabled) { background: var(--accent); color: #fff; }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 46px;
+    padding: 10px 18px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    font-size: 16px;
+    transition: background .15s ease-out, color .15s ease-out;
+  }
+  .btn-primary { background: var(--accent-grad); border-color: transparent; color: #fff; }
+  .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
+  .btn-block { width: 100%; }
+  .btn-ghost { background: transparent; border-color: var(--line); color: var(--ink); }
+  .btn-ghost:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+  .btn-sm { min-height: 36px; padding: 6px 14px; font-size: 14px; }
+
+  .badge { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; }
+  .badge-green { background: rgba(18,196,125,.12); color: var(--up); border: 1px solid rgba(18,196,125,.35); }
+  .badge-gray { background: rgba(95,114,153,.18); color: var(--muted); border: 1px solid var(--line); }
+  .badge-orange { background: rgba(245,185,66,.12); color: var(--gold); border: 1px solid rgba(245,185,66,.35); }
+
+  .sub-big { font-size: 18px; font-weight: 600; }
+  .sub-meta { color: var(--muted); font-size: 14px; margin-top: 4px; }
+  .ent-title { font-size: 13px; color: var(--accent); margin: 16px 0 6px; padding-top: 12px; border-top: 1px solid var(--line); }
+  .ent-item { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+  .ent-item:last-child { border-bottom: none; }
+  .ent-item .ent-name { font-weight: 600; font-size: 14px; }
+  .ent-item .ent-meta { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .ent-item a { color: var(--accent); font-size: 13px; text-decoration: none; white-space: nowrap; }
+
+  .plan-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 12px 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .plan-item:last-child { border-bottom: none; }
+  .plan-item .pname { font-weight: 600; }
+  .plan-item .pmeta { color: var(--muted); font-size: 13px; }
+
+  .order-item { padding: 10px 0; border-bottom: 1px solid var(--line); font-size: 14px; }
+  .order-item:last-child { border-bottom: none; }
+  .order-item .mono { font-family: ui-monospace, "SF Mono", Consolas, monospace; font-size: 12px; color: var(--muted); }
+
+  /* 弹窗 */
+  .modal-mask {
+    position: fixed; inset: 0;
+    background: rgba(3, 7, 18, .72);
+    display: flex; align-items: center; justify-content: center;
+    padding: 20px; z-index: 100;
+  }
+  .modal { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 24px; width: 100%; max-width: 400px; }
+  .modal h3 { font-size: 17px; margin-bottom: 14px; }
+  .pay-addr {
+    word-break: break-all;
+    font-family: ui-monospace, "SF Mono", Consolas, monospace;
+    font-size: 13px;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 10px 12px;
+    margin: 8px 0 12px;
+  }
+  .pay-row { display: flex; justify-content: space-between; font-size: 14px; padding: 4px 0; }
+  .pay-row .k { color: var(--muted); }
+  .modal-actions { display: flex; gap: 10px; justify-content: flex-end; margin-top: 14px; }
+
+  #toast {
+    position: fixed; left: 50%; bottom: 36px;
+    transform: translateX(-50%) translateY(12px);
+    background: var(--panel2); color: var(--ink); border: 1px solid var(--line);
+    padding: 10px 20px; border-radius: 8px; font-size: 14px;
+    opacity: 0; pointer-events: none;
+    transition: opacity .2s ease-out, transform .2s ease-out;
+    z-index: 200; max-width: 90vw;
+  }
+  #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  #toast.err { background: var(--danger); }
+
+  .foot { text-align: center; color: var(--muted); font-size: 12px; margin-top: 20px; }
+
+  /* ===== 响应式：平板 ===== */
+  @media (min-width: 768px) {
+    .wrap { max-width: 720px; padding: 32px 24px 64px; }
+    .brand { margin-bottom: 28px; }
+  }
+
+  /* ===== 响应式：电脑宽屏 ===== */
+  @media (min-width: 1024px) {
+    .wrap { max-width: 1120px; padding: 36px 32px 72px; }
+    .brand { text-align: left; margin-bottom: 26px; }
+    .brand h1 { font-size: 26px; }
+    /* 登录/注册保持窄卡片居中，不铺满 */
+    #authView { max-width: 460px; margin: 0 auto; }
+    /* 已登录区域改为左右双栏 */
+    #mainView {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 18px;
+      align-items: start;
+    }
+    #mainView > .panel { margin-bottom: 0; }
+    #mainView > .panel:nth-child(1) { grid-column: 1 / -1; }  /* 我的订阅 通栏 */
+    #mainView > #logoutBtn { grid-column: 1 / -1; max-width: 260px; justify-self: center; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="brand">
+    <h1><span class="brand-logo"><img src="/static/xcat_logo.png?v=8" alt="XCAT"></span>XCAT 会员中心</h1>
+    <p>跟单交易 · 订阅服务</p>
+  </div>
+
+  <!-- ============ 未登录：登录 / 注册 ============ -->
+  <div id="authView">
+    <div class="tabs">
+      <button id="tabLogin" class="active" type="button">登录</button>
+      <button id="tabRegister" type="button">注册</button>
+    </div>
+
+    <form id="loginForm" class="panel">
+      <div class="field">
+        <label for="liEmail">邮箱</label>
+        <input id="liEmail" type="email" required autocomplete="username" placeholder="you@example.com">
+      </div>
+      <div class="field">
+        <label for="liPassword">密码</label>
+        <input id="liPassword" type="password" required autocomplete="current-password" placeholder="请输入密码">
+      </div>
+      <button class="btn btn-primary btn-block" id="liBtn" type="submit">登 录</button>
+    </form>
+
+    <form id="registerForm" class="panel hidden">
+      <div class="field">
+        <label for="rgEmail">邮箱</label>
+        <input id="rgEmail" type="email" required autocomplete="username" placeholder="用于接收验证码">
+      </div>
+      <div class="field">
+        <label for="rgCode">邮箱验证码</label>
+        <div class="code-row">
+          <input id="rgCode" type="text" inputmode="numeric" maxlength="6" placeholder="6 位数字">
+          <button id="sendCodeBtn" type="button">获取验证码</button>
+        </div>
+      </div>
+      <div class="field">
+        <label for="rgPassword">设置密码</label>
+        <input id="rgPassword" type="password" required minlength="8" maxlength="64" autocomplete="new-password" placeholder="8-64 位">
+      </div>
+      <div class="field">
+        <label for="rgNickname">昵称（可选）</label>
+        <input id="rgNickname" type="text" maxlength="50" placeholder="怎么称呼你">
+      </div>
+      <button class="btn btn-primary btn-block" id="rgBtn" type="submit">注 册</button>
+    </form>
+  </div>
+
+  <!-- ============ 已登录 ============ -->
+  <div id="mainView" class="hidden">
+    <div class="panel">
+      <h3>我的订阅</h3>
+      <div id="subInfo"><span class="sub-meta">加载中…</span></div>
+      <div class="ent-title">信号源订阅</div>
+      <div id="entList"><span class="sub-meta">加载中…</span></div>
+    </div>
+
+    <div class="panel">
+      <h3>订阅套餐</h3>
+      <div id="planList"><span class="sub-meta">加载中…</span></div>
+    </div>
+
+    <div class="panel">
+      <h3>我的订单</h3>
+      <div id="orderList"><span class="sub-meta">加载中…</span></div>
+    </div>
+
+    <div class="panel">
+      <h3>修改密码</h3>
+      <form id="cpForm">
+        <div class="field">
+          <label for="cpOld">原密码</label>
+          <input id="cpOld" type="password" required autocomplete="current-password">
+        </div>
+        <div class="field">
+          <label for="cpNew">新密码</label>
+          <input id="cpNew" type="password" required minlength="8" maxlength="64" autocomplete="new-password" placeholder="8-64 位，改完所有设备需重新登录">
+        </div>
+        <button class="btn btn-ghost btn-block" id="cpBtn" type="submit">确认修改</button>
+      </form>
+    </div>
+
+    <button class="btn btn-ghost btn-block" id="logoutBtn" type="button">退出登录</button>
+  </div>
+
+  <div class="foot">XCAT CopyTrader</div>
+</div>
+
+<!-- ============ 支付信息弹窗 ============ -->
+<div id="payModal" class="modal-mask hidden">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="payTitle">
+    <h3 id="payTitle">订单详情</h3>
+    <div class="pay-row"><span class="k">订单号</span><span id="payOrderNo" class="mono"></span></div>
+    <div class="pay-row"><span class="k">应付金额</span><span id="payAmount"></span></div>
+    <div class="pay-row"><span class="k">网络</span><span id="payNetwork"></span></div>
+    <div class="pay-row"><span class="k">支付状态</span><span id="payStatus">待生成独立收款地址</span></div>
+    <div class="pay-row"><span class="k">链上确认</span><span id="payConfirmations">—</span></div>
+    <div class="pay-row"><span class="k">支付截止</span><span id="payExpires">—</span></div>
+    <div class="pay-addr" id="payAddr"></div>
+    <div class="c-down" style="font-size:12px;line-height:1.6;margin-top:6px;text-align:left">本地址仅对本订单有效，请勿保存复用；订单过期后（含过期后补转）不予自动到账，需人工核验。请勿向任何旧地址转账。</div>
+    <div class="sub-meta" id="paySafetyNotice">本订单的独立收款地址尚未生成。请勿向旧的公共收款地址转账。支付功能上线后，系统将在此显示本订单专属地址和链上确认进度。</div>
+    <div class="modal-actions">
+      <button class="btn btn-ghost btn-sm" id="payRefresh" type="button">刷新状态</button>
+      <button class="btn btn-ghost btn-sm" id="payClose" type="button">关闭</button>
+      <button class="btn btn-primary btn-sm hidden" id="payCopy" type="button">复制收款地址</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+(function () {
+  "use strict";
+  var $ = function (s, r) { return (r || document).querySelector(s); };
+
+  var state = { token: localStorage.getItem("xcat_user_token") || localStorage.getItem("xcat_token") || "" };
+
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+  function pad(n) { return n < 10 ? "0" + n : "" + n; }
+  function fmtTime(iso) {
+    if (!iso) return "—";
+    var d = new Date(iso);
+    if (isNaN(d)) return "—";
+    return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) +
+           " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
+  }
+  var toastTimer = null;
+  function toast(msg, isErr) {
+    var t = $("#toast");
+    t.textContent = msg;
+    t.className = "show" + (isErr ? " err" : "");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { t.className = ""; }, 3200);
+  }
+
+  async function api(path, opts) {
+    opts = opts || {};
+    var headers = {};
+    if (state.token) headers["Authorization"] = "Bearer " + state.token;
+    if (opts.body) headers["Content-Type"] = "application/json";
+    var r = await fetch(path, {
+      method: opts.method || "GET",
+      headers: headers,
+      body: opts.body ? JSON.stringify(opts.body) : undefined
+    });
+    if (r.status === 401 && state.token) {
+      doLogout("登录已过期，请重新登录");
+      throw new Error("401");
+    }
+    var data = await r.json().catch(function () { return {}; });
+    if (!r.ok) {
+      if (!opts.silent) {
+        toast(typeof data.detail === "string" ? data.detail : ("请求失败 " + r.status), true);
+      }
+      throw new Error("" + r.status);
+    }
+    return data;
+  }
+
+  /* ---------- 视图切换 ---------- */
+  function showAuth() {
+    $("#authView").classList.remove("hidden");
+    $("#mainView").classList.add("hidden");
+  }
+  function showMain() {
+    $("#authView").classList.add("hidden");
+    $("#mainView").classList.remove("hidden");
+    loadSubscription();
+    loadEntitlements();
+    loadPlans();
+    loadOrders();
+  }
+  function doLogout(msg) {
+    state.token = "";
+    // 两套 key 都必须清掉，否则收益页 signal_detail.html 读到残留的 xcat_token 仍判定为已登录
+    localStorage.removeItem("xcat_user_token");
+    localStorage.removeItem("xcat_token");
+    localStorage.removeItem("xcat_user");
+    showAuth();
+    if (msg) toast(msg);
+  }
+
+  $("#tabLogin").addEventListener("click", function () {
+    $("#tabLogin").classList.add("active");
+    $("#tabRegister").classList.remove("active");
+    $("#loginForm").classList.remove("hidden");
+    $("#registerForm").classList.add("hidden");
+  });
+  $("#tabRegister").addEventListener("click", function () {
+    $("#tabRegister").classList.add("active");
+    $("#tabLogin").classList.remove("active");
+    $("#registerForm").classList.remove("hidden");
+    $("#loginForm").classList.add("hidden");
+  });
+
+  /* ---------- 发送验证码（带 60 秒倒计时） ---------- */
+  var cdTimer = null;
+  $("#sendCodeBtn").addEventListener("click", async function () {
+    var email = $("#rgEmail").value.trim();
+    if (!email) { toast("请先填写邮箱", true); return; }
+    var btn = this;
+    btn.disabled = true;
+    try {
+      await api("/api/auth/send-code", { method: "POST", body: { email: email } });
+      toast("验证码已发送，请查收邮件");
+      var left = 60;
+      btn.textContent = left + " 秒后重发";
+      cdTimer = setInterval(function () {
+        left -= 1;
+        if (left <= 0) {
+          clearInterval(cdTimer);
+          btn.disabled = false;
+          btn.textContent = "获取验证码";
+        } else {
+          btn.textContent = left + " 秒后重发";
+        }
+      }, 1000);
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = "获取验证码";
+    }
+  });
+
+  /* ---------- 注册（成功后自动登录） ---------- */
+  $("#registerForm").addEventListener("submit", async function (e) {
+    e.preventDefault();
+    var btn = $("#rgBtn");
+    btn.disabled = true;
+    btn.textContent = "注册中…";
+    try {
+      var email = $("#rgEmail").value.trim();
+      var password = $("#rgPassword").value;
+      await api("/api/auth/register", {
+        method: "POST",
+        body: {
+          email: email,
+          password: password,
+          nickname: $("#rgNickname").value.trim(),
+          code: $("#rgCode").value.trim()
+        }
+      });
+      var t = await api("/api/auth/login", { method: "POST", body: { email: email, password: password } });
+      state.token = t.access_token;
+      localStorage.setItem("xcat_user_token", state.token);
+      toast("注册成功，已自动登录");
+      showMain();
+    } catch (err) { /* toast 已提示 */ } finally {
+      btn.disabled = false;
+      btn.textContent = "注 册";
+    }
+  });
+
+  /* ---------- 登录 ---------- */
+  $("#loginForm").addEventListener("submit", async function (e) {
+    e.preventDefault();
+    var btn = $("#liBtn");
+    btn.disabled = true;
+    btn.textContent = "登录中…";
+    try {
+      var t = await api("/api/auth/login", {
+        method: "POST",
+        body: { email: $("#liEmail").value.trim(), password: $("#liPassword").value }
+      });
+      state.token = t.access_token;
+      localStorage.setItem("xcat_user_token", state.token);
+      toast("登录成功");
+      showMain();
+    } catch (err) { /* toast 已提示 */ } finally {
+      btn.disabled = false;
+      btn.textContent = "登 录";
+    }
+  });
+
+  $("#logoutBtn").addEventListener("click", function () { doLogout("已退出登录"); });
+
+  /* ---------- 我的订阅 ---------- */
+  async function loadSubscription() {
+    var box = $("#subInfo");
+    try {
+      // 新体系：订阅 = 信号源权益（entitlements），不再依赖旧 subscription 表
+      var list = await api("/api/entitlements/my", { silent: true });
+      var active = (list || []).filter(function (e) { return e.status === "active"; });
+      if (!active.length) {
+        box.innerHTML = '<span class="sub-meta">暂无订阅，可在下方「订阅套餐」开通</span>';
+        return;
+      }
+      var nearest = active.slice().sort(function (a, b) {
+        return new Date(a.expires_at) - new Date(b.expires_at);
+      })[0];
+      box.innerHTML =
+        '<div><span class="sub-big">' + active.length + ' 个信号源</span> ' +
+        '<span class="badge badge-green">生效中</span></div>' +
+        '<div class="sub-meta">最近到期：' + fmtTime(nearest.expires_at) + '</div>' +
+        '<div class="sub-meta">明细见下方「信号源订阅」</div>';
+    } catch (err) {
+      box.innerHTML = '<span class="sub-meta">暂无订阅，可在下方「订阅套餐」开通</span>';
+    }
+  }
+
+  /* ---------- 我的信号源订阅 ---------- */
+  async function loadEntitlements() {
+    var box = $("#entList");
+    try {
+      var list = await api("/api/entitlements/my", { silent: true });
+      if (!list || !list.length) {
+        box.innerHTML = '<span class="sub-meta">暂无信号源订阅。联系客服或管理员开通。</span>';
+        return;
+      }
+      box.innerHTML = list.map(function (e) {
+        var st = e.status === "active"
+          ? '<span class="badge badge-green">生效中</span>'
+          : '<span class="badge badge-gray">已过期</span>';
+        var link = '/signal/' + encodeURIComponent(e.source_key);
+        return '<div class="ent-item"><div>' +
+          '<div class="ent-name">' + esc(e.source_key) + ' ' + st + '</div>' +
+          '<div class="ent-meta">可跟 ' + e.max_followers + ' 个账号 · 剩余 ' + e.days_remaining + ' 天 · 到期 ' + fmtTime(e.expires_at) + '</div>' +
+          '</div><a href="' + link + '">查看收益 ›</a></div>';
+      }).join("");
+    } catch (err) {
+      box.innerHTML = '<span class="sub-meta">信号源订阅加载失败</span>';
+    }
+  }
+
+  /* ---------- 套餐 + 购买 ---------- */
+  var orderCache = Object.create(null);
+  async function loadPlans() {
+    var box = $("#planList");
+    try {
+      // 新体系套餐来自 /api/site/plans（不依赖已不存在的 plans 表）
+      var plans = await api("/api/site/plans");
+      if (!plans || !plans.length) {
+        box.innerHTML = '<span class="sub-meta">暂无可用套餐</span>';
+        return;
+      }
+      box.innerHTML = "";
+      plans.forEach(function (p) {
+        var row = document.createElement("div");
+        row.className = "plan-item";
+        row.innerHTML =
+          "<div><div class='pname'>" + esc(p.name) + "</div>" +
+          "<div class='pmeta'>" + p.months + " 个月 · " + (p.free ? "免费推广档" : (p.price + " USDT / 账号 / 月")) + "</div></div>" +
+          "<div style='text-align:right'><div class='pname'>" + (p.free ? "免费" : (p.price + " USDT")) + "</div></div>";
+        var btn = document.createElement("button");
+        btn.className = "btn btn-primary btn-sm";
+        btn.type = "button";
+        btn.textContent = "订阅";
+        btn.style.marginLeft = "10px";
+        // 新体系下单走订阅页，不在会员中心直接建旧订单
+        btn.addEventListener("click", function () { location.href = "/subscribe"; });
+        row.appendChild(btn);
+        box.appendChild(row);
+      });
+    } catch (err) {
+      box.innerHTML = '<span class="sub-meta">加载失败，请刷新重试</span>';
+    }
+  }
+
+  async function buyPlan(plan, btn) {
+    btn.disabled = true;
+    btn.textContent = "创建中…";
+    try {
+      var order = await api("/api/orders", { method: "POST", body: { plan_id: plan.id } });
+      showOrderDetail(order);
+      loadOrders();
+    } catch (err) { /* toast 已提示 */ } finally {
+      btn.disabled = false;
+      btn.textContent = "购买";
+    }
+  }
+
+  var activePaymentOrderId = null;
+  var activePaymentOrder = null;
+
+  async function showOrderDetail(order) {
+    activePaymentOrderId = order.id;
+    activePaymentOrder = order;
+    var requestedOrderId = order.id;
+    $("#payTitle").textContent = "订单详情";
+    $("#payOrderNo").textContent = order.order_no || "—";
+    $("#payAmount").textContent = Number(order.price_usdt || 0).toFixed(2) + " USDT";
+    $("#payNetwork").textContent = "正在读取支付网络…";
+    $("#payStatus").textContent = orderBadgeText(order.status);
+    $("#payConfirmations").textContent = "—";
+    $("#payExpires").textContent = "—";
+    $("#payAddr").textContent = "正在读取本订单专属收款地址…";
+    $("#paySafetyNotice").textContent = "正在读取支付信息，请勿向任何旧的公共收款地址转账。";
+    $("#payCopy").classList.add("hidden");
+    $("#payModal").classList.remove("hidden");
+
+    try {
+      var payment = await api(
+        "/api/orders/" + encodeURIComponent(order.id) + "/payment",
+        { silent: true }
+      );
+      if (activePaymentOrderId !== requestedOrderId) return;
+
+      $("#payOrderNo").textContent = payment.order_no;
+      $("#payAmount").textContent = payment.expected_amount + " " + payment.token_symbol;
+      $("#payNetwork").textContent = payment.network_name + " · Chain ID " + payment.chain_id;
+      $("#payStatus").textContent = paymentStatusText(payment.payment_status);
+      $("#payConfirmations").textContent =
+        payment.current_confirmations + " / " + payment.required_confirmations;
+      $("#payExpires").textContent = fmtTime(payment.expires_at);
+      $("#payAddr").textContent = payment.receive_address;
+
+      var expiry = fmtTime(payment.expires_at);
+      var progress = payment.current_confirmations + " / " + payment.required_confirmations;
+      if (payment.payment_status === "paid") {
+        $("#paySafetyNotice").textContent =
+          "链上付款已达到要求的确认数（" + progress + "），无需重复转账。";
+      } else {
+        $("#paySafetyNotice").textContent =
+          "请仅向此地址发送 Binance-Peg BSC-USD（BEP-20），网络必须为 BNB Smart Chain。" +
+          "应付金额：" + payment.expected_amount + " " + payment.token_symbol +
+          "；当前确认数：" + progress + "；支付有效期至：" + expiry +
+          "。请勿发送其他网络或其他资产，付款状态以系统链上核验结果为准。";
+      }
+
+      if (!["paid", "expired", "rejected", "reorged"].includes(payment.payment_status)) {
+        $("#payCopy").classList.remove("hidden");
+      }
+    } catch (err) {
+      if (activePaymentOrderId !== requestedOrderId) return;
+      $("#payNetwork").textContent = "—";
+      $("#payStatus").textContent = "暂无可用支付信息";
+      $("#payConfirmations").textContent = "—";
+      $("#payExpires").textContent = "—";
+      $("#payAddr").textContent = "本订单暂无可用的专属收款地址。";
+      $("#payCopy").classList.add("hidden");
+      if (err.message === "409") {
+        $("#paySafetyNotice").textContent =
+          "该订单尚未生成专属支付信息。请重新创建订单或联系客服处理；请勿向旧的公共收款地址转账。";
+      } else if (err.message === "404") {
+        $("#paySafetyNotice").textContent = "订单不存在或无权查看此订单的支付信息。";
+      } else {
+        $("#paySafetyNotice").textContent =
+          "支付信息暂时无法读取，请稍后重试。请勿向旧的公共收款地址转账。";
+      }
+    }
+  }
+
+  function paymentStatusText(status) {
+    return ({
+      created: "待付款",
+      broadcasting: "交易已提交，等待确认",
+      confirming: "链上确认中",
+      paid: "已确认到账",
+      underpaid: "付款金额不足",
+      overpaid_review: "超额付款，待人工核查",
+      expired: "支付已过期",
+      reorged: "检测到链重组，复核中",
+      rejected: "支付未通过核验"
+    })[status] || status || "未知";
+  }
+
+  function orderBadgeText(status) {
+    return ({ pending: "待支付", paid: "已支付", refunded: "已退款", payment_revoked: "支付已撤销" })[status] || status || "未知";
+  }
+
+  function closePayModal() { $("#payModal").classList.add("hidden"); }
+  $("#payRefresh").addEventListener("click", async function () {
+    if (!activePaymentOrder) return;
+    var btn = this;
+    btn.disabled = true;
+    try {
+      await showOrderDetail(activePaymentOrder);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  $("#payClose").addEventListener("click", closePayModal);
+  $("#payModal").addEventListener("click", function (e) {
+    if (e.target === this) closePayModal();
+  });
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape" && !$("#payModal").classList.contains("hidden")) closePayModal();
+  });
+  $("#payCopy").addEventListener("click", async function () {
+    var addr = $("#payAddr").textContent;
+    try {
+      await navigator.clipboard.writeText(addr);
+      toast("收款地址已复制");
+    } catch (err) {
+      var ta = document.createElement("textarea");
+      ta.value = addr;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+      toast("收款地址已复制");
+    }
+  });
+
+  /* ---------- 我的订单 ---------- */
+  function orderBadge(st) {
+    if (st === "paid") return '<span class="badge badge-green">已支付</span>';
+    if (st === "pending") return '<span class="badge badge-orange">待支付</span>';
+    return '<span class="badge badge-gray">' + esc(st) + "</span>";
+  }
+  async function loadOrders() {
+    var box = $("#orderList");
+    // 新体系订单为占位（支付资金核心暂未接入），暂无落库订单查询接口。
+    box.innerHTML = '<span class="sub-meta">订单记录将在支付功能上线后显示。当前请前往「订阅套餐」发起订阅。</span>';
+  }
+
+  /* ---------- 修改密码 ---------- */
+  $("#cpForm").addEventListener("submit", async function (e) {
+    e.preventDefault();
+    var btn = $("#cpBtn");
+    btn.disabled = true;
+    try {
+      await api("/api/auth/change-password", {
+        method: "POST",
+        body: { old_password: $("#cpOld").value, new_password: $("#cpNew").value }
+      });
+      toast("密码已修改，请重新登录");
+      setTimeout(function () { doLogout(); }, 1200);
+    } catch (err) {
+      btn.disabled = false;
+    }
+  });
+
+  /* ---------- 启动：有 token 直接进 ---------- */
+  if (state.token) {
+    api("/api/auth/me").then(function () {
+      showMain();
+    }).catch(function () { /* 401 已处理 */ });
+  }
+})();
+</script>
+</body>
+</html>

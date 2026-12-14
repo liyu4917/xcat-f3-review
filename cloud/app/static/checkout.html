@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>确认订单 · XCAT</title>
+<link rel="stylesheet" href="/static/site.css?v=8">
+</head>
+<body data-nav="subscribe">
+<div class="app">
+  <div id="topbar"></div>
+  <div id="desktopnav"></div>
+  <div class="wrap">
+    <div class="sec-h"><h2>确认订单</h2></div>
+    <div class="card">
+      <div class="field" style="display:flex;justify-content:space-between;margin:0 0 10px"><span class="muted">信号源</span><span id="oSource">—</span></div>
+      <div class="field" style="display:flex;justify-content:space-between;margin:0 0 10px"><span class="muted">套餐</span><span id="oPlan">—</span></div>
+      <div class="field" style="display:flex;justify-content:space-between;margin:0 0 10px"><span class="muted">跟单账号数</span><span id="oAcct">—</span></div>
+      <div class="field" style="display:flex;justify-content:space-between;margin:0 0 10px"><span class="muted">时长</span><span id="oMonths">—</span></div>
+      <div style="display:flex;justify-content:space-between;padding-top:12px;border-top:1px solid var(--border)">
+        <span class="muted">应付金额</span><span style="font-size:22px;font-weight:800" class="c-up" id="oAmount">—</span>
+      </div>
+    </div>
+    <div class="card">
+      <div class="notice">下单后 30 分钟内完成支付，超时订单自动取消并释放容量。付款请认准 BSC · BEP-20 USDT。</div>
+    </div>
+    <button class="btn btn-primary btn-block" id="submit" style="margin-top:16px">提交订单并前往支付</button>
+    <a class="btn btn-ghost btn-block" href="/subscribe" style="margin-top:10px">返回修改</a>
+  </div>
+  <div id="tabbar"></div>
+</div>
+<script src="/static/site.js?v=8"></script>
+<script>
+const q = new URLSearchParams(location.search);
+const info = {
+  source:q.get('source')||'', plan:q.get('plan')||'',
+  accounts:q.get('accounts')||'1', months:q.get('months')||'1',
+  amount:Number(q.get('amount')||0)
+};
+document.getElementById('oSource').textContent = info.source;
+document.getElementById('oPlan').textContent = info.plan;
+document.getElementById('oAcct').textContent = info.accounts + ' 个';
+document.getElementById('oMonths').textContent = info.months + ' 个月';
+document.getElementById('oAmount').textContent = XCAT.money(info.amount) + ' USDT';
+document.getElementById('submit').onclick = async function(){
+  if(!XCAT.token()){ location.href='/login?next='+encodeURIComponent(location.pathname+location.search); return; }
+  const btn = this;
+  btn.disabled = true; btn.textContent = '提交中…';
+  // 第四刀：真实下单，金额由服务端按套餐×账号×月数计算
+  const r = await XCAT.api('/api/payments/orders', {method:'POST', json:{
+    source_key: info.source, plan_code: info.plan,
+    accounts: Number(info.accounts), months: Number(info.months)
+  }});
+  if(!r.ok || !r.data || !r.data.order_no){
+    btn.disabled = false; btn.textContent = '提交订单并前往支付';
+    const code = (r.data&&r.data.code) || (r.data&&r.data.detail&&r.data.detail.code) || '';
+    const map = {rpc_not_configured:'支付通道尚未就绪', wallet_xpub_not_configured:'收款钱包尚未就绪',
+      payment_ttl_not_configured:'支付参数尚未就绪', confirmations_not_configured:'支付参数尚未就绪',
+      payment_not_ready:'支付通道尚未就绪，请稍后再试'};
+    alert(map[code] || ('下单失败，请稍后重试' + (code?('（'+code+'）'):'')));
+    return;
+  }
+  const p = new URLSearchParams(Object.assign({}, info, {
+    order: r.data.order_no, amount: r.data.amount
+  }));
+  location.href = '/pay?'+p.toString();
+};
+</script>
+</body>
+</html>

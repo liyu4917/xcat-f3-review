@@ -1,0 +1,2 @@
+# 所有文件按原始字节存储，禁止 git 换行转换，保证 raw SHA 与 manifest 一致
+* -text

@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>注册 · XCAT</title>
+<link rel="stylesheet" href="/static/site.css?v=8">
+</head>
+<body data-nav="me">
+<div class="app">
+  <div id="topbar"></div>
+  <div id="desktopnav"></div>
+  <div class="wrap">
+    <div class="form-title">注册会员</div>
+    <div class="form-sub">注册后即可浏览信号广场、订阅信号源</div>
+    <div class="card">
+      <div id="refTip" class="notice" style="margin-bottom:14px;display:none">你由好友邀请注册，绑定成功将计入代理推荐。</div>
+      <div class="field"><label>邮箱</label><input id="email" type="email" placeholder="you@example.com"></div>
+      <div class="field"><label>昵称（可选）</label><input id="nickname" type="text" placeholder="怎么称呼你"></div>
+      <div class="field"><label>密码</label><input id="password" type="password" placeholder="至少 8 位"></div>
+      <div class="field" id="codeField"><label>邮箱验证码 <span style="color:var(--dim);font-weight:400">（必填）</span></label>
+        <div style="display:flex;gap:8px"><input id="code" placeholder="6 位验证码"><button class="btn btn-ghost btn-sm" id="sendCode">发送验证码</button></div>
+      </div>
+      <button class="btn btn-primary btn-block" id="regBtn">注册</button>
+      <div id="err" style="color:var(--down);font-size:12px;margin-top:10px;min-height:16px"></div>
+      <div style="margin-top:14px;font-size:12px;color:var(--sub)">已有账号？<a href="/login" style="color:var(--brand)">去登录</a></div>
+    </div>
+  </div>
+  <div id="tabbar"></div>
+</div>
+<script src="/static/site.js?v=8"></script>
+<script>
+// 识别邀请码 ?ref=，注册时随请求提交（后端按设计稿下一刀绑定 inviter_id）
+const ref = new URLSearchParams(location.search).get('ref')||'';
+if(ref){ document.getElementById('refTip').style.display='block'; }
+
+document.getElementById('sendCode').onclick = async function(){
+  const err = document.getElementById('err'); err.textContent='';
+  const email = document.getElementById('email').value.trim();
+  if(!email){ err.textContent='请先填写邮箱'; return; }
+  const btn = this;
+  const r = await XCAT.api('/api/auth/send-code', {method:'POST', json:{email}});
+  err.style.color = r.ok?'var(--up)':'var(--down)';
+  err.textContent = r.ok?'验证码已发送，请查收邮件（10 分钟内有效）':((r.data&&r.data.detail)||'发送失败');
+  if(r.ok){
+    btn.disabled = true;
+    let sec = 60;
+    btn.textContent = sec + 's 后重发';
+    const timer = setInterval(()=>{
+      sec--;
+      if(sec<=0){ clearInterval(timer); btn.disabled=false; btn.textContent='发送验证码'; }
+      else btn.textContent = sec + 's 后重发';
+    }, 1000);
+  }
+};
+
+document.getElementById('regBtn').onclick = async function(){
+  const err = document.getElementById('err'); err.textContent=''; err.style.color='var(--down)';
+  const email = document.getElementById('email').value.trim();
+  const nickname = document.getElementById('nickname').value.trim();
+  const password = document.getElementById('password').value;
+  const code = document.getElementById('code').value.trim();
+  if(!email || password.length<8){ err.textContent='请填写邮箱和至少 8 位密码'; return; }
+  const payload = {email, password, nickname:nickname||null};
+  if(code) payload.code = code;
+  if(ref) payload.ref = ref;
+  const r = await XCAT.api('/api/auth/register', {method:'POST', json:payload});
+  if(!r.ok){ err.textContent=(r.data&&r.data.detail)||'注册失败'; return; }
+  // 注册成功自动登录
+  const lr = await XCAT.api('/api/auth/login', {method:'POST', json:{email, password}});
+  if(lr.ok){
+    XCAT.setToken(lr.data.access_token);
+    const me = await XCAT.api('/api/auth/me');
+    XCAT.setUser(me.ok?me.data:{email:email});
+  }
+  location.href = XCAT.nextUrl('/user');
+};
+</script>
+</body>
+</html>

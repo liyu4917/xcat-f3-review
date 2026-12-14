@@ -1,0 +1,4 @@
+# Additional runtime dependencies for the standalone BSC scanner worker.
+# Install alongside the main cloud application requirements.
+web3==8.0.0
+psycopg2-binary>=2.9,<3

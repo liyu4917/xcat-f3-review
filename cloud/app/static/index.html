@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>XCAT · 信号订阅与跟单</title>
+<link rel="stylesheet" href="/static/site.css?v=8">
+</head>
+<body data-nav="home">
+<div class="app">
+  <div id="topbar"></div>
+  <div id="desktopnav"></div>
+
+  <div class="wrap">
+    <div class="hero-banner">
+      <div class="help"><a href="/help">帮助中心</a><a href="/user#service">客服</a></div>
+      <div class="kicker">SIGNAL · COPY TRADING</div>
+      <h1>XCAT</h1>
+      <div class="slogan">信号订阅 · 跟单交易 · 快车道执行</div>
+    </div>
+
+    <div class="sec-h"><h2>合作券商</h2><span class="muted" style="font-size:12px">低点差 · 快速开户</span></div>
+    <div class="ad-strip" id="adStrip">
+      <div class="ad-card">
+        <div><div class="ad-t">TMGM · 澳大利亚 ASIC</div><div class="ad-s">全牌照监管 · 低点差 · 快速开户</div></div>
+        <a class="btn btn-ghost btn-sm" href="/brokers">注册开户</a>
+      </div>
+    </div>
+    <div class="ad-dots" id="adDots"></div>
+
+    <div class="sec-h"><h2>功能导航</h2></div>
+    <div class="grid">
+      <a class="cell" href="/sources"><div class="ic">📈</div><div class="lb">信号广场</div></a>
+      <a class="cell" href="/subscribe"><div class="ic">💎</div><div class="lb">订阅套餐</div></a>
+      <a class="cell" href="/user"><div class="ic">👤</div><div class="lb">会员中心</div></a>
+      <a class="cell" href="/agent"><div class="ic">🤝</div><div class="lb">代理中心</div></a>
+      <a class="cell" href="/download"><div class="ic">⬇️</div><div class="lb">软件下载</div></a>
+      <a class="cell" href="/market"><div class="ic">🛠️</div><div class="lb">EA/交易系统</div></a>
+    </div>
+
+    <div class="sec" style="margin-top:18px">
+      <div class="notice">XCAT 提供信号订阅与跟单技术服务。交易有风险，入市需谨慎。收益数据仅对已订阅会员开放，不构成投资建议。</div>
+    </div>
+  </div>
+
+  <div id="tabbar"></div>
+</div>
+<script src="/static/site.js?v=8"></script>
+<script>
+(async function(){
+  // 券商广告：可单可多，后台数据为空时回退到内置占位
+  try{
+    const r = await fetch('/api/brokers');
+    if(r.ok){
+      const list = await r.json();
+      if(Array.isArray(list) && list.length){
+        const strip = document.getElementById('adStrip');
+        const dots = document.getElementById('adDots');
+        strip.innerHTML = list.map((b,i)=>
+          '<div class="ad-card"><div><div class="ad-t">'+XCAT.esc(b.name)+'</div>'+
+          '<div class="ad-s">'+XCAT.esc(b.slogan||'低点差 · 快速开户')+'</div></div>'+
+          '<a class="btn btn-ghost btn-sm" href="'+XCAT.esc(b.link||'/brokers')+'">注册开户</a></div>'
+        ).join('');
+        dots.innerHTML = list.map((_,i)=>'<i class="'+(i===0?'on':'')+'"></i>').join('');
+      }
+    }
+  }catch(e){}
+})();
+</script>
+</body>
+</html>
