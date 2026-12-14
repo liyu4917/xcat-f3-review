@@ -103,6 +103,7 @@ if [ -z "$DB_URL" ]; then
   echo "DB_CHECK=FAIL (DATABASE_URL unavailable in .env)"
   FAIL=$((FAIL+1))
 else
+  DB_URL="${DB_URL/postgresql+asyncpg:\/\//postgresql:\/\/}"
   VERSION="$(psql "$DB_URL" -Atqc "SELECT version_num FROM alembic_version" 2>/dev/null || true)"
   echo "ALEMBIC_VERSION=${VERSION:-UNAVAILABLE}"
   TRIGGERS="$(psql "$DB_URL" -Atqc "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid WHERE c.relname='f3_credential_issues' AND NOT t.tgisinternal AND t.tgenabled='A'" 2>/dev/null || true)"
