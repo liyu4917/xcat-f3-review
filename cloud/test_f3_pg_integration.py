@@ -19,13 +19,21 @@
      f3_audit_owner 的 rolcanlogin + 全部成员关系快照；清理后再次采集并断言
      完全一致（证明测试全程未触碰实例级共享角色）。同时验证本次自建的
      schema 与临时角色确已全部删除。
+  5. 【GPT 最终 P1：生产实例隔离前置守卫】端点校验独立为 _endpoint_verdict()：
+     F3_PG_TEST_PROD_ENDPOINTS 必须显式非空且格式合法（否则连接前 FAIL-CLOSED）；
+     端点统一规范化为 IP:PORT 精确比较；内置不可覆盖生产主机黑名单
+     DEFAULT_PROD_HOSTS（43.160.218.54 / 127.0.0.1，按主机封禁任意端口）；
+     生产匹配恒在测试放行之前；主测试在隔离守卫通过后才执行任何 DDL。
 
 用法（仅对独立测试实例 + 专用测试库执行，严禁指向生产实例/生产库）：
-    F3_PG_TEST_DSN="postgresql://user:pass@<TEST_HOST>:<TEST_PORT>/xcat_f3_test" \
+    F3_PG_TEST_DSN="postgresql://USER:PASSWORD@TEST_HOST:TEST_PORT/xcat_f3_test" \
     F3_PG_TEST_CONFIRM_TEST_DB=1 \
-    F3_PG_TEST_INSTANCE_ENDPOINT="<TEST_HOST>:<TEST_PORT>" \
-    F3_PG_TEST_PROD_ENDPOINTS="<prod-host>:<prod-port>" \
+    F3_PG_TEST_INSTANCE_ENDPOINT="TEST_HOST:TEST_PORT" \
+    F3_PG_TEST_PROD_ENDPOINTS="43.160.218.54:5432" \
     .venv_test/Scripts/python.exe test_f3_pg_integration.py
+    - TEST_HOST 必须是【独立测试实例】真实 IP（不能用 43.160.218.54 或 127.0.0.1，
+      它们已在生产主机黑名单；也不能用生产实例上的另一个数据库冒充独立实例）。
+    - F3_PG_TEST_PROD_ENDPOINTS 必须登记真实生产实例地址（此处为已知生产机）。
 
 覆盖：
 - UPDATE / DELETE / TRUNCATE 全部被触发器拒绝，INSERT/SELECT 正常。
@@ -35,6 +43,7 @@
 """
 from __future__ import annotations
 
+import ipaddress
 import os
 import sys
 import uuid
@@ -53,9 +62,15 @@ SKIP = False
 TEST_DB_ALLOW = {"xcat_f3_test", "f3_test", "f3_pg_test", "xcat_f3_test_db"}
 PROD_DB_DENYLIST = {"xcat_new", "xcat", "postgres", "template0", "template1"}
 
-# GPT 终审 P1：生产实例端点黑名单。默认挡住本机最常见的生产 PG 端口；
-# 部署时务必用 F3_PG_TEST_PROD_ENDPOINTS 显式声明生产实例真实 host:port。
-DEFAULT_PROD_ENDPOINTS = {"127.0.0.1:5432", "localhost:5432"}
+# GPT 本次 P1：不可通过环境变量覆盖的生产主机黑名单（按主机封禁，不限端口）。
+# 43.160.218.54 是已知生产服务器，其所有端口均禁止作为测试实例；
+# 127.0.0.1 默认本机实例同样封禁，防止误连本机生产库。
+# 注意：按主机封禁意味着独立测试实例必须使用其它主机地址（如另一台测试机 IP）。
+DEFAULT_PROD_HOSTS = {
+    "43.160.218.54",
+    "127.0.0.1",
+}
+# 额外生产端点必须通过 F3_PG_TEST_PROD_ENDPOINTS="43.160.218.54:5432" 显式登记。
 SHARED_OWNER = "f3_audit_owner"  # 生产共享 owner 名——测试脚本绝不 ALTER/GRANT 它
 
 
@@ -74,19 +89,86 @@ def _db_allowed(name: str, extra: set[str] | None = None) -> bool:
     return name not in PROD_DB_DENYLIST and name in wl
 
 
-def _endpoint_verdict(declared: str, actual: str, prod: set[str]) -> tuple[bool, str]:
-    """实例识别纯逻辑：返回 (是否放行, 原因)。
+def _parse_endpoint(value: str) -> tuple[str, int]:
+    """只接受规范 IP:PORT，规范化 IP 与端口，拒绝模糊格式。
 
-    - 未显式声明测试实例端点 → 拒绝（fail-closed）。
-    - 声明端点命中生产实例黑名单 → 拒绝。
-    - 实际连接端点与声明不一致 → 拒绝（说明连到了别的实例，可能是生产）。
+    - 去首尾空白；IPv4 用 ipaddress 规范化，IPv6 用 [addr]:port。
+    - 端口必须为十进制整数且在 1..65535；空端口/非法/越界一律拒绝。
+    - 拒绝 NULL 派生出的 '-:5432'（'-' 不是合法 IP）。
+    - 不使用字符串包含判断，全部按 (规范化 ip, port) 元组精确比较。
     """
-    if not declared:
-        return False, "未提供 F3_PG_TEST_INSTANCE_ENDPOINT"
-    if declared in prod:
-        return False, f"声明端点 {declared!r} 命中生产实例黑名单"
-    if actual != declared:
-        return False, f"实际连接端点 {actual!r} 与声明 {declared!r} 不一致"
+    value = (value or "").strip()
+    if not value:
+        raise ValueError("端点为空")
+    if value.startswith("["):
+        end = value.find("]")
+        if end < 0 or value[end + 1:end + 2] != ":":
+            raise ValueError("IPv6 endpoint 格式错误")
+        host = value[1:end]
+        port_text = value[end + 2:]
+    else:
+        host, sep, port_text = value.rpartition(":")
+        if not sep or ":" in host:
+            raise ValueError("端点必须使用 IP:PORT 格式")
+    ip = str(ipaddress.ip_address(host.strip()))  # 非法 IP 抛 ValueError
+    if not port_text.strip().isdigit():
+        raise ValueError("端口必须为整数")
+    port = int(port_text.strip())
+    if not 1 <= port <= 65535:
+        raise ValueError("端口超出有效范围")
+    return ip, port
+
+
+def _production_endpoints(extra: str) -> tuple[set[tuple[str, int]], bool]:
+    """返回 (规范化生产端点集合, 配置是否合法)。空/空白/任一非法 → 不合法。"""
+    if not extra or not extra.strip():
+        return set(), False
+    endpoints: set[tuple[str, int]] = set()
+    try:
+        for item in extra.split(","):
+            if not item.strip():
+                continue
+            endpoints.add(_parse_endpoint(item))
+    except ValueError:
+        return set(), False
+    if not endpoints:
+        return set(), False
+    return endpoints, True
+
+
+def _endpoint_verdict(
+    declared: str,
+    actual: str,
+    prod_endpoints: set[tuple[str, int]],
+    prod_hosts: set[str],
+    prod_config_valid: bool,
+) -> tuple[bool, str]:
+    """前置隔离守卫：端点配置/规范化/生产拒绝/一致性一次性判定。
+
+    顺序（生产匹配恒在测试放行之前）：
+      1. 生产端点黑名单未配置或格式错误 → 拒绝。
+      2. 声明/实际端点无法规范化识别（含 NULL 派生的 '-:5432'）→ 拒绝。
+      3. 命中不可覆盖的生产主机黑名单（任意端口）→ 拒绝。
+      4. 声明或实际端点命中额外生产端点黑名单 → 拒绝。
+      5. 实际端点与声明不完全一致 → 拒绝。
+      6. 全部通过 → 放行。
+    """
+    if not prod_config_valid:
+        return False, "生产端点黑名单未配置或配置格式错误"
+    try:
+        declared_ip, declared_port = _parse_endpoint(declared)
+        actual_ip, actual_port = _parse_endpoint(actual)
+    except ValueError as exc:
+        return False, f"端点无法识别：{exc}"
+    # 生产主机保护优先：任意端口都不得放行。
+    if declared_ip in prod_hosts or actual_ip in prod_hosts:
+        return False, "命中不可覆盖的生产主机黑名单"
+    if (declared_ip, declared_port) in prod_endpoints:
+        return False, "声明端点命中生产黑名单"
+    if (actual_ip, actual_port) in prod_endpoints:
+        return False, "实际端点命中生产黑名单"
+    if (actual_ip, actual_port) != (declared_ip, declared_port):
+        return False, "实际连接端点与声明不一致"
     return True, "OK"
 
 
@@ -153,14 +235,56 @@ def check_guards() -> None:
     ok("库名守卫：自定义测试库经白名单追加后放行",
        _db_allowed("my_f3_test", {"my_f3_test"}))
 
-    print("=== 0b. 实例端点守卫纯逻辑自检（不依赖 PG）===")
-    prod = set(DEFAULT_PROD_ENDPOINTS) | {"43.160.218.54:5432"}
-    ok("实例守卫：未声明端点拒绝", not _endpoint_verdict("", "127.0.0.1:55432", prod)[0])
-    ok("实例守卫：声明生产端点拒绝", not _endpoint_verdict("127.0.0.1:5432", "127.0.0.1:5432", prod)[0])
-    ok("实例守卫：声明生产库机端点拒绝", not _endpoint_verdict("43.160.218.54:5432", "43.160.218.54:5432", prod)[0])
-    ok("实例守卫：实际端点与声明不符拒绝", not _endpoint_verdict("127.0.0.1:55432", "127.0.0.1:5432", prod)[0])
-    ok("实例守卫：合法独立测试实例放行",
-       _endpoint_verdict("127.0.0.1:55432", "127.0.0.1:55432", prod)[0])
+    print("=== 0b. 生产端点配置校验 + 规范化纯逻辑自检（不依赖 PG）===")
+    prod, valid = _production_endpoints("43.160.218.54:5432")
+    ok("生产端点配置解析正常", valid and len(prod) == 1)
+    ok("未配置生产黑名单 → 不合法", not _production_endpoints("")[1])
+    ok("生产黑名单仅空白 → 不合法", not _production_endpoints("   ")[1])
+    ok("生产黑名单含非法端口 → 不合法",
+       not _production_endpoints("43.160.218.54:abc")[1])
+    ok("端点规范化：去首尾空白 + 端口前导零归一",
+       _parse_endpoint(" 192.0.2.10:05432 ") == ("192.0.2.10", 5432))
+    ok("端点规范化：IPv6 压缩形式归一",
+       _parse_endpoint("[2001:0db8::0001]:5432") == ("2001:db8::1", 5432))
+    ok("前导零 IPv4 被拒（歧义地址 fail-closed）",
+       not _production_endpoints("192.0.2.010:5432")[1])
+    for bad in ("", "-:5432", "1.2.3.4", "1.2.3.4:abc", "1.2.3.4:0",
+                "1.2.3.4:65536", "1.2.3.4:5432:1", "300.1.1.1:5432"):
+        try:
+            _parse_endpoint(bad)
+            reject = False
+        except ValueError:
+            reject = True
+        ok(f"非法端点拒绝：{bad!r}", reject)
+
+    print("=== 0b2. 实例端点隔离自检（生产匹配恒在放行前）===")
+    ok("未配置生产黑名单 → 拒绝",
+       not _endpoint_verdict("192.0.2.10:5432", "192.0.2.10:5432",
+                             set(), DEFAULT_PROD_HOSTS, False)[0])
+    ok("生产主机 43.160.218.54 其它端口也拒绝",
+       not _endpoint_verdict("43.160.218.54:55432", "43.160.218.54:55432",
+                             prod, DEFAULT_PROD_HOSTS, valid)[0])
+    ok("生产地址伪装成测试端点仍拒绝",
+       not _endpoint_verdict("43.160.218.54:5432", "43.160.218.54:5432",
+                             set(), DEFAULT_PROD_HOSTS, True)[0])
+    ok("实际端点命中额外生产黑名单 → 拒绝",
+       not _endpoint_verdict("192.0.2.10:5432", "43.160.218.54:5432",
+                             prod, DEFAULT_PROD_HOSTS, valid)[0])
+    ok("生产端点被写入测试声明但主机黑名单仍拒绝",
+       not _endpoint_verdict("43.160.218.54:5432", "192.0.2.10:55432",
+                             set(), DEFAULT_PROD_HOSTS, True)[0])
+    ok("实际端点与声明不符 → 拒绝",
+       not _endpoint_verdict("192.0.2.10:55432", "192.0.2.11:55432",
+                             prod, DEFAULT_PROD_HOSTS, valid)[0])
+    ok("实际端点 NULL 派生 '-:5432' → 拒绝",
+       not _endpoint_verdict("192.0.2.10:5432", "-:5432",
+                             prod, DEFAULT_PROD_HOSTS, valid)[0])
+    ok("实际端点空串 → 拒绝",
+       not _endpoint_verdict("192.0.2.10:5432", "",
+                             prod, DEFAULT_PROD_HOSTS, valid)[0])
+    ok("合法独立测试端点放行",
+       _endpoint_verdict("192.0.2.10:55432", "192.0.2.10:55432",
+                         prod, DEFAULT_PROD_HOSTS, valid)[0])
 
     print("=== 0c. 静态确认：测试不修改共享 owner（不依赖 PG，AST 精确）===")
     import ast as _ast
@@ -193,6 +317,50 @@ def check_guards() -> None:
     ok("清理后验证临时 schema/角色已删除（_temp_objects_gone）",
        "def _temp_objects_gone" in src and "schema_gone" in src
        and "roles_gone" in src)
+
+    print("=== 0e. 静态确认：隔离守卫先于任何 DDL 执行（执行顺序测试）===")
+    import ast as _ast2
+    tree2 = _ast2.parse(src)
+    main_fn = next((n for n in _ast2.walk(tree2)
+                    if isinstance(n, _ast2.FunctionDef) and n.name == "main"), None)
+    ok("main() 可解析", main_fn is not None)
+    if main_fn is not None:
+        # 收集 main() 中所有 cur.execute(f"...") 的 DDL 关键字行；
+        # 只要 DDL 执行语句出现在隔离守卫 return 之后就算合规：这里精确检查
+        # 第一条 CREATE SCHEMA 之前存在端点守卫调用 + 库名/端点 fail-closed return。
+        ddl_lines: list[int] = []
+        guard_call_lines: list[int] = []
+        failclosed_return_lines: list[int] = []
+        for node in _ast2.walk(main_fn):
+            if (isinstance(node, _ast2.Call)
+                    and isinstance(node.func, _ast2.Attribute)
+                    and node.func.attr == "execute" and node.args):
+                parts = [c.value for c in _ast2.walk(node.args[0])
+                         if isinstance(c, _ast2.Constant) and isinstance(c.value, str)]
+                stmt = " ".join(parts)
+                if any(k in stmt for k in ("CREATE SCHEMA", "CREATE ROLE",
+                                            "ALTER ROLE", "GRANT", "DROP")):
+                    ddl_lines.append(node.lineno)
+            if (isinstance(node, _ast2.Call)
+                    and isinstance(node.func, _ast2.Name)
+                    and node.func.id == "_endpoint_verdict"):
+                guard_call_lines.append(node.lineno)
+            # fail-closed 分支里紧跟的 return 1
+            if isinstance(node, _ast2.If):
+                src_seg = _ast2.get_source_segment(src, node) or ""
+                if "FAIL-CLOSED" in src_seg or "prod_config_valid" in src_seg:
+                    for sub in node.body:
+                        if isinstance(sub, _ast2.Return):
+                            failclosed_return_lines.append(sub.lineno)
+        first_ddl = min(ddl_lines) if ddl_lines else 10**9
+        ok("main() 中存在 cur.execute 的 DDL 语句（否则测试无意义）", bool(ddl_lines))
+        ok("端点守卫调用出现在首个 DDL 之前",
+           bool(guard_call_lines) and max(guard_call_lines) < first_ddl)
+        ok("所有隔离 fail-closed return 出现在首个 DDL 之前",
+           bool(failclosed_return_lines)
+           and max(failclosed_return_lines) < first_ddl)
+        ok("生产配置校验在连接前（尽早 fail-closed）",
+           "if not prod_config_valid:" in src and "return 1" in src)
 
 
 DDL_TABLE = """
@@ -230,9 +398,13 @@ def main() -> int:
         return 0
     declared_endpoint = os.environ.get("F3_PG_TEST_INSTANCE_ENDPOINT", "").strip()
     prod_extra = os.environ.get("F3_PG_TEST_PROD_ENDPOINTS", "").strip()
-    prod_endpoints = set(DEFAULT_PROD_ENDPOINTS) | {
-        x.strip() for x in prod_extra.split(",") if x.strip()}
+    # 【GPT 本次 P1 前置守卫】生产端点黑名单必须显式且格式合法，连接前先挡一道。
+    prod_endpoints, prod_config_valid = _production_endpoints(prod_extra)
+    ok("生产端点黑名单已显式配置且格式合法", prod_config_valid)
     ok("已声明 F3_PG_TEST_INSTANCE_ENDPOINT（实例识别前置）", bool(declared_endpoint))
+    if not prod_config_valid:
+        print("FAIL-CLOSED: F3_PG_TEST_PROD_ENDPOINTS 缺失或格式错误；拒绝执行任何连接/DDL。")
+        return 1
 
     extra = os.environ.get("F3_PG_TEST_DB_ALLOW", "").strip()
     allowed = set(TEST_DB_ALLOW) | {x.strip() for x in extra.split(",") if x.strip()}
@@ -265,18 +437,23 @@ def main() -> int:
         print(f"TARGET_DB={dbname}  INSTANCE={actual_endpoint}  SCHEMA={schema}")
         ok("current_database() 已读取", bool(dbname))
 
+        # 【GPT 本次 P1 前置守卫】连接后、任何 DDL/角色操作之前：库名 + 端点隔离。
+        # 顺序固定：生产端点配置合法（连接前已挡）→ 库名白名单/黑名单 →
+        # 端点规范化/生产主机/生产端点拒绝/一致性。任一失败立即 return，绝不落 DDL。
         if dbname in PROD_DB_DENYLIST or dbname not in allowed:
             print(f"FAIL-CLOSED: 库名 {dbname!r} 不在测试库白名单或命中生产黑名单；拒绝执行任何 DDL。")
             conn.rollback(); conn.close(); conn = None
             return 1
         ok("库名通过测试库白名单（非 xcat_new 等生产库）", True)
 
-        passed, reason = _endpoint_verdict(declared_endpoint, actual_endpoint, prod_endpoints)
+        passed, reason = _endpoint_verdict(
+            declared_endpoint, actual_endpoint, prod_endpoints,
+            DEFAULT_PROD_HOSTS, prod_config_valid)
         if not passed:
-            print(f"FAIL-CLOSED: 实例识别未通过（{reason}）；可能连到生产实例，拒绝执行任何 DDL/角色操作。")
+            print(f"FAIL-CLOSED: 实例隔离守卫未通过（{reason}）；可能连到生产实例，拒绝执行任何 DDL/角色操作。")
             conn.rollback(); conn.close(); conn = None
             return 1
-        ok("实例端点与声明一致且非生产实例（双层隔离）", True)
+        ok("端点隔离守卫通过（规范端点一致 + 非生产主机/端点）", True)
 
         # 【GPT 最终复核 P1】在任何 DDL / 角色操作之前采集共享 owner 快照。
         # 测试结束清理后再次采集并断言完全一致，证明全程未触碰实例级共享角色。

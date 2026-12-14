@@ -1,0 +1,26 @@
+F3 生产实例隔离 P1 最终修复 · SHA256 清单
+基线: d05b77e933bc6ad457a868d82aa943b015598ded
+分支: f3-prod-isolation-fix（以交付消息中给出的固定提交 SHA 为准）
+生成: 2026-12-14 12:02:07 +0800
+
+=== 本轮改动文件（复核重点）===
+8e809f9b46b5de72d87a50a5060dbd6bc56e5ace67c7afcf07f4b8ac992105ec *cloud/test_f3_pg_integration.py
+631005cbae8f22e9714a3bac24a6ae627051cd336f7ef6329113304d09db656e *交付/部署预案_不执行.md
+d60f96ee899fde664e7c36bc1bdba792173dd4e1da7cbb565e32a67a04d3207d *交付/真实环境验证步骤_待U6授权.md
+75a6e0540c39cbcdc631a220657cc3cca0911ce432e1f11732e8d514bc340a60 *交付/测试原始输出_生产隔离P1_20261214.txt
+05e932023a7c61b5e16c3be20d21b95fbd8fc684450ec0b6e1764681856885c9 *交付/生产隔离P1最终修复说明_20261214.md
+
+=== 冻结未改文件（确认哈希未变）===
+e4347441bc6f64a42b240d8a37e21a4d3697abe614ba8fa23fd79fae54379879 *cloud/app/services/f3_credential.py
+609ec678d9e5875779d331ac557dd86a72e7a5bf439eddf022be8f2f60f59bab *cloud/app/f3_credential_models.py
+9c3eeb9ae2017cca0baab38905efff578740a75a86c0e32a628aed07d24c4b7a *cloud/app/f3_credential_guard.py
+6bb5abfa0ef5e6c8190ead7a8bc0995c65abc2c8b7cfb58fc55f02874db71a76 *cloud/app/routers/f3_credential.py
+69e8675ca47c0f4ee26ec39cb037f371e060f01e1147b9981a14b3eb08671d28 *cloud/app/config.py
+MISSING cloud/app/admin_auth.py
+4545926ae01bc84d05ea9e270bbc6584366064896fc15d9a6291583285e5f3d3 *cloud/alembic/versions/0005_f3_credential_issues.py
+1fc0be3f4e636ec5c0e8c401f3caf07c9f9b5f96d73f9899bfee9d94c1302e82 *cloud/scripts/gen_f3_keypair.py
+b7b397033b2571d8b38c6de70dd538cfa2653abd701402b63b684ac9d9193b44 *cloud/scripts/pg_f3_audit_privileges.sql
+c5d55c7e0c6c7eae98f488b9dda7c1d7f78781cb15693a27315c4a20b334cf66 *cloud/test_f3_signing.py
+56652e96b361efd83a1b800f962d3413d58cdd8a7190e22342b7d4764065af99 *cloud/test_f3_credential_api.py
+1585557a17ac5c5ebcea64f786c50da05c13c1ee776caa64452487ece660a69b *cloud/test_f3_keygen.py
+8e6fbe3598eed1f8deeb01508914bd5bfb45bbe6dc6a0a456c599940a9695d17 *cloud/test_f3_migration.py
