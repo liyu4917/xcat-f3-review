@@ -21,8 +21,10 @@
      schema 与临时角色确已全部删除。
   5. 【GPT 最终 P1：生产实例隔离前置守卫】端点校验独立为 _endpoint_verdict()：
      F3_PG_TEST_PROD_ENDPOINTS 必须显式非空且格式合法（否则连接前 FAIL-CLOSED）；
-     端点统一规范化为 IP:PORT 精确比较；内置不可覆盖生产主机黑名单
-     DEFAULT_PROD_HOSTS（43.160.218.54 / 127.0.0.1，按主机封禁任意端口）；
+     端点统一规范化为 IP:PORT 精确比较（IPv4-mapped IPv6 归一为对应 IPv4，
+     堵住 ::ffff:43.160.218.54 绕过 IPv4 黑名单）；内置不可覆盖生产主机黑名单
+     DEFAULT_PROD_HOSTS（43.160.218.54 / 127.0.0.1 / ::1，按主机封禁任意端口）；
+     PostgreSQL 实际地址经 _pg_server_endpoint() 拼接（IPv6 带方括号，NULL→空串）；
      生产匹配恒在测试放行之前；主测试在隔离守卫通过后才执行任何 DDL。
 
 用法（仅对独立测试实例 + 专用测试库执行，严禁指向生产实例/生产库）：
@@ -64,11 +66,13 @@ PROD_DB_DENYLIST = {"xcat_new", "xcat", "postgres", "template0", "template1"}
 
 # GPT 本次 P1：不可通过环境变量覆盖的生产主机黑名单（按主机封禁，不限端口）。
 # 43.160.218.54 是已知生产服务器，其所有端口均禁止作为测试实例；
-# 127.0.0.1 默认本机实例同样封禁，防止误连本机生产库。
+# 127.0.0.1 / ::1 是本机 IPv4/IPv6 回环实例，同样封禁，防止误连本机生产库。
 # 注意：按主机封禁意味着独立测试实例必须使用其它主机地址（如另一台测试机 IP）。
+# IPv4-mapped IPv6（::ffff:43.160.218.54）在 _parse_endpoint() 归一为 IPv4 后命中此表。
 DEFAULT_PROD_HOSTS = {
     "43.160.218.54",
     "127.0.0.1",
+    "::1",
 }
 # 额外生产端点必须通过 F3_PG_TEST_PROD_ENDPOINTS="43.160.218.54:5432" 显式登记。
 SHARED_OWNER = "f3_audit_owner"  # 生产共享 owner 名——测试脚本绝不 ALTER/GRANT 它
@@ -84,6 +88,15 @@ def ok(name: str, cond: bool) -> None:
     print("  PASS", name)
 
 
+def _rejects(fn) -> bool:
+    """纯逻辑辅助：调用 fn 应抛 ValueError（用于断言拒绝）。"""
+    try:
+        fn()
+    except ValueError:
+        return True
+    return False
+
+
 def _db_allowed(name: str, extra: set[str] | None = None) -> bool:
     wl = set(TEST_DB_ALLOW) | (extra or set())
     return name not in PROD_DB_DENYLIST and name in wl
@@ -93,6 +106,7 @@ def _parse_endpoint(value: str) -> tuple[str, int]:
     """只接受规范 IP:PORT，规范化 IP 与端口，拒绝模糊格式。
 
     - 去首尾空白；IPv4 用 ipaddress 规范化，IPv6 用 [addr]:port。
+    - IPv4-mapped IPv6（::ffff:x.x.x.x）归一为对应 IPv4 字符串表示。
     - 端口必须为十进制整数且在 1..65535；空端口/非法/越界一律拒绝。
     - 拒绝 NULL 派生出的 '-:5432'（'-' 不是合法 IP）。
     - 不使用字符串包含判断，全部按 (规范化 ip, port) 元组精确比较。
@@ -110,13 +124,30 @@ def _parse_endpoint(value: str) -> tuple[str, int]:
         host, sep, port_text = value.rpartition(":")
         if not sep or ":" in host:
             raise ValueError("端点必须使用 IP:PORT 格式")
-    ip = str(ipaddress.ip_address(host.strip()))  # 非法 IP 抛 ValueError
+    addr = ipaddress.ip_address(host.strip())  # 非法 IP 抛 ValueError
+    # 【GPT 最终补丁】IPv4-mapped IPv6（如 ::ffff:43.160.218.54）必须归一
+    # 为对应 IPv4，否则会绕开按 IPv4 表示的生产主机黑名单。
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    ip = str(addr)
     if not port_text.strip().isdigit():
         raise ValueError("端口必须为整数")
     port = int(port_text.strip())
     if not 1 <= port <= 65535:
         raise ValueError("端口超出有效范围")
     return ip, port
+
+
+def _pg_server_endpoint(srv_addr, srv_port) -> str:
+    """把 PostgreSQL inet_server_addr()/inet_server_port() 结果拼成规范端点串。
+
+    - IPv6 地址带方括号 [addr]:port，才能被 _parse_endpoint() 正确识别。
+    - NULL / '-'（COALESCE 占位）/ 空端口 → 返回空串，交给端点守卫 fail-closed。
+    """
+    if srv_addr == "-" or srv_addr is None or srv_port is None:
+        return ""
+    return (f"[{srv_addr}]:{srv_port}" if ":" in srv_addr
+            else f"{srv_addr}:{srv_port}")
 
 
 def _production_endpoints(extra: str) -> tuple[set[tuple[str, int]], bool]:
@@ -286,6 +317,46 @@ def check_guards() -> None:
        _endpoint_verdict("192.0.2.10:55432", "192.0.2.10:55432",
                          prod, DEFAULT_PROD_HOSTS, valid)[0])
 
+    print("=== 0b3. IPv4-mapped IPv6 / IPv6 端点规范化自检（不依赖 PG）===")
+    # IPv4-mapped IPv6 必须归一为对应 IPv4，堵住 ::ffff:43.160.218.54 绕过 IPv4 黑名单。
+    ok("IPv4-mapped IPv6 归一为 IPv4（[::ffff:43.160.218.54]:5432）",
+       _parse_endpoint("[::ffff:43.160.218.54]:5432") == ("43.160.218.54", 5432))
+    ok("IPv4-mapped IPv6（非生产）同样归一为 IPv4",
+       _parse_endpoint("[::ffff:192.0.2.10]:5432") == ("192.0.2.10", 5432))
+    ok("IPv4-mapped 裸写缺方括号 → 拒绝（IPv6 必须 [addr]:port）",
+       _rejects(lambda: _parse_endpoint("::ffff:192.0.2.10:5432")))
+    ok("IPv4-mapped 生产地址无法通过端点守卫",
+       not _endpoint_verdict("[::ffff:43.160.218.54]:5432",
+                             "[::ffff:43.160.218.54]:5432",
+                             set(), DEFAULT_PROD_HOSTS, True)[0])
+    ok("IPv4-mapped 生产地址藏在 actual 端也无法通过",
+       not _endpoint_verdict("192.0.2.10:5432", "[::ffff:43.160.218.54]:5432",
+                             prod, DEFAULT_PROD_HOSTS, valid)[0])
+    ok("[::1]:5432 命中 IPv6 回环生产主机黑名单",
+       not _endpoint_verdict("[::1]:5432", "[::1]:5432",
+                             set(), DEFAULT_PROD_HOSTS, True)[0])
+    ok("普通 IPv6 测试地址可正确解析",
+       _parse_endpoint("[2001:db8::a]:55432") == ("2001:db8::a", 55432))
+    ok("普通 IPv6 测试实例端点放行",
+       _endpoint_verdict("[2001:db8::a]:55432", "[2001:db8::a]:55432",
+                         prod, DEFAULT_PROD_HOSTS, valid)[0])
+    # PostgreSQL inet_server_addr()/inet_server_port() 拼接必须与解析自洽。
+    ok("PG 返回 IPv6 地址拼接为 [IPv6]:PORT",
+       _pg_server_endpoint("2001:db8::a", 55432) == "[2001:db8::a]:55432")
+    ok("PG 返回 IPv4 地址拼接为 IPv4:PORT",
+       _pg_server_endpoint("192.0.2.10", 5432) == "192.0.2.10:5432")
+    ok("PG 返回 IPv6 拼接结果能被 _parse_endpoint 识别",
+       _parse_endpoint(_pg_server_endpoint("2001:db8::a", 55432))
+       == ("2001:db8::a", 55432))
+    ok("PG 返回 NULL('-')地址拼接为空串 → 守卫拒绝",
+       not _endpoint_verdict("192.0.2.10:5432",
+                             _pg_server_endpoint("-", 5432),
+                             prod, DEFAULT_PROD_HOSTS, valid)[0])
+    ok("PG 返回 None 端口拼接为空串 → 守卫拒绝",
+       not _endpoint_verdict("192.0.2.10:5432",
+                             _pg_server_endpoint("192.0.2.10", None),
+                             prod, DEFAULT_PROD_HOSTS, valid)[0])
+
     print("=== 0c. 静态确认：测试不修改共享 owner（不依赖 PG，AST 精确）===")
     import ast as _ast
     src = Path(__file__).read_text(encoding="utf-8")
@@ -433,8 +504,10 @@ def main() -> int:
             dbname = cur.fetchone()[0]
             cur.execute("SELECT COALESCE(inet_server_addr()::text,'-'), inet_server_port()")
             srv_addr, srv_port = cur.fetchone()
-        actual_endpoint = f"{srv_addr}:{srv_port}"
-        print(f"TARGET_DB={dbname}  INSTANCE={actual_endpoint}  SCHEMA={schema}")
+        # 【GPT 最终补丁】走与纯逻辑自检同源的 _pg_server_endpoint()：IPv6 带方括号，
+        # NULL/'-' 地址或空端口 → 空串 → 端点守卫 fail-closed。
+        actual_endpoint = _pg_server_endpoint(srv_addr, srv_port)
+        print(f"TARGET_DB={dbname}  INSTANCE={actual_endpoint!r}  SCHEMA={schema}")
         ok("current_database() 已读取", bool(dbname))
 
         # 【GPT 本次 P1 前置守卫】连接后、任何 DDL/角色操作之前：库名 + 端点隔离。
