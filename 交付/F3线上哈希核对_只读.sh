@@ -45,7 +45,7 @@ echo
 echo "--- F3 key material metadata only (no contents) ---"
 python3 - <<'PY'
 from pathlib import Path
-import os, stat
+import os, stat, sys
 env_path = Path(".env")
 values = {}
 if env_path.is_file():
@@ -71,7 +71,20 @@ else:
         print("PRIVATE_KEY_MODE_0600=" + str(mode == 0o600))
 public_ring = Path("keys/public_keyring.json")
 print("PUBLIC_KEYRING_EXISTS=" + str(public_ring.is_file()))
+ok = (
+    bool(values.get("kid_set")) and bool(values.get("ttl_set"))
+    and bool(key_path) and Path(key_path).is_file()
+    and stat.S_IMODE(Path(key_path).stat().st_mode) == 0o600
+    and public_ring.is_file()
+)
+sys.exit(0 if ok else 1)
 PY
+if [ "$?" -ne 0 ]; then
+  echo "KEY_METADATA_CHECK=FAIL"
+  FAIL=$((FAIL+1))
+else
+  echo "KEY_METADATA_CHECK=PASS"
+fi
 
 echo
 echo "--- PostgreSQL migration and audit trigger (read only) ---"
@@ -87,7 +100,8 @@ PY
 )"
 fi
 if [ -z "$DB_URL" ]; then
-  echo "DB_CHECK=SKIP (DATABASE_URL unavailable in .env)"
+  echo "DB_CHECK=FAIL (DATABASE_URL unavailable in .env)"
+  FAIL=$((FAIL+1))
 else
   VERSION="$(psql "$DB_URL" -Atqc "SELECT version_num FROM alembic_version" 2>/dev/null || true)"
   echo "ALEMBIC_VERSION=${VERSION:-UNAVAILABLE}"
