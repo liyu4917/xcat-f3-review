@@ -289,3 +289,77 @@ def test_wal_complete_ack_audit_status_reported():
     assert 'ea_archived' in src, "需区分 EA 归档确认"
     assert 'os.fsync' in src, "文件审计应 fsync 落盘"
     assert '_audit_wal_complete_ack(ack_type, ack)' in src
+
+
+
+# ==================== PR-1F：拒绝证据必须先持久化 ====================
+
+def test_rejection_audit_is_fsynced_and_idempotent(tmp_path, monkeypatch):
+    """永久拒收记录先 append+fsync；重复消费同一 offset 不重复写入。"""
+    from app.f3_executor_daemon import persist_ndjson_rejections
+    ev = tmp_path / "deals.ndjson"
+    ev.write_text("", encoding="utf-8")
+    rejected = [{"reason": "schema mismatch", "offset": 128, "line": 4}]
+    ok, audit_path = persist_ndjson_rejections(str(ev), BATCH, TID, rejected)
+    assert ok is True
+    audit = tmp_path / "xcat_f3_rejected_evidence.ndjson"
+    assert audit_path == str(audit)
+    rows = [json.loads(x) for x in audit.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 1
+    assert rows[0]["batch_id"] == BATCH
+    assert rows[0]["terminal_id"] == TID
+    assert rows[0]["rejection"]["offset"] == 128
+    assert rows[0]["event_id"]
+
+    ok2, _ = persist_ndjson_rejections(str(ev), BATCH, TID, rejected)
+    assert ok2 is True
+    rows2 = audit.read_text(encoding="utf-8").splitlines()
+    assert len(rows2) == 1, "同一拒绝事件重试不得重复追加"
+
+
+def test_corrupt_rejection_audit_blocks_offset_advance(tmp_path):
+    """拒绝审计已有损坏行时 fail-closed，不覆盖、不推进。"""
+    from app.f3_executor_daemon import persist_ndjson_rejections
+    ev = tmp_path / "deals.ndjson"
+    ev.write_text("", encoding="utf-8")
+    audit = tmp_path / "xcat_f3_rejected_evidence.ndjson"
+    audit.write_text("{broken-json\\n", encoding="utf-8")
+    ok, reason = persist_ndjson_rejections(
+        str(ev), BATCH, TID, [{"reason": "bad json", "offset": 20}])
+    assert ok is False
+    assert "CORRUPT_LINE" in reason
+    assert audit.read_text(encoding="utf-8") == "{broken-json\\n"
+
+
+def test_rejection_audit_failure_holds_ndjson_offset(tmp_path, monkeypatch):
+    """永久拒收若无法持久化审计，消费游标必须保持原值。"""
+    db = Database(":memory:")
+    repo = Repo(db)
+    _setup_submitted(db, repo)
+    ev_path = tmp_path / "ev.ndjson"
+    # 完整行但 schema 错误，解析器会拒绝并建议越过该行。
+    ev_path.write_text(json.dumps({"schema": 99, "batch": BATCH}) + "\\n",
+                       encoding="utf-8")
+    offsets = {BATCH: 0}
+    ctx = _FakeCtx(str(ev_path), offsets)
+    import app.f3_executor_daemon as daemon
+    monkeypatch.setattr(daemon, "persist_ndjson_rejections",
+                        lambda *a, **k: (False, "simulated_disk_full"))
+    daemon.reconcile_batch_with_mt5(
+        db, repo, BATCH, TID,
+        ticket_rows=[{"position_ticket": 111, "position_identifier": 1001,
+                      "target_volume_units": 10, "volume_step": 0.01,
+                      "mapping_id": 0, "lease_version": 1}],
+        mt5_ctx=ctx)
+    assert offsets[BATCH] == 0
+
+
+# ==================== PR-1F：归档必须是 COMPLETED ====================
+
+def test_mql5_archive_reuse_requires_completed_state():
+    """合法 checksum 不等于完成；复用旧归档必须再校验 state=COMPLETED。"""
+    src = _mql5_src()
+    assert "bool WalArchiveIsCompletedForBatch" in src
+    assert "state == WAL_ST_COMPLETED" in src
+    assert "WalArchiveIsCompletedForBatch(dst, batch)" in src
+    assert "WalArchiveIsCompletedForBatch(dst, expected_batch)" in src
