@@ -265,6 +265,8 @@ def test_mql5_oninit_keeps_other_batch_freeze():
     src = _mql5_src()
     assert 'freezeIsOtherBatch' in src, "必须识别冻结标记属于其他批次"
     assert 'finalized && !freezeIsOtherBatch' in src, "仅同批终态才自愈"
+    assert 'freezeBatch == "" || doneBatch == "" || freezeBatch != doneBatch' in src, \
+        "冻结标记身份缺失/损坏时必须保留冻结"
     assert 'WalClearStaleAfterArchive(doneBatch)' in src, "只清同批残留"
 
 
