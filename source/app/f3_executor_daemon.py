@@ -303,10 +303,14 @@ def persist_ndjson_rejections(evidence_path: str, batch_id: str, terminal_id: st
             with open(audit_path, "r", encoding="utf-8", errors="replace") as src:
                 for line in src:
                     try:
-                        event_id = json.loads(line).get("event_id")
-                        if event_id:
-                            existing.add(str(event_id))
-                    except (ValueError, TypeError):
+                        audit_row = json.loads(line)
+                        if not isinstance(audit_row, dict):
+                            return False, "REJECTION_AUDIT_CONTAINS_CORRUPT_LINE"
+                        event_id = audit_row.get("event_id")
+                        if not isinstance(event_id, str) or len(event_id) != 64:
+                            return False, "REJECTION_AUDIT_MISSING_EVENT_ID"
+                        existing.add(event_id)
+                    except (ValueError, TypeError, AttributeError):
                         # 已损坏的审计行不能被静默修复或覆盖；拒绝推进 offset。
                         return False, "REJECTION_AUDIT_CONTAINS_CORRUPT_LINE"
         with open(audit_path, "a", encoding="utf-8", newline="\n") as dst:
@@ -557,7 +561,10 @@ def reconcile_batch_with_mt5(db, repo, batch_id: str, terminal_id: str,
     all_done = bool(verdicts) and all(v.action == "RECONCILED" for v in verdicts)
     if not all_done:
         states = {v.ticket: v.final_state for v in verdicts}
-        return {"ok": False, "reason": "NOT_ALL_RECONCILED", "states": states}
+        return {"ok": False, "reason": "NOT_ALL_RECONCILED", "states": states,
+                "ndjson_rejected": len(ndjson_rejected),
+                "ndjson_rejection_audit_persisted": rejection_audit_ok,
+                "ndjson_rejection_audit_path": rejection_audit_path}
 
     closed_tickets = {int(v.ticket) for v in verdicts}
     wb = _writeback_mappings(db, ticket_rows, closed_tickets)
