@@ -394,7 +394,7 @@ def test_inout_reversal_forces_unknown_and_holds_offset(tmp_path, monkeypatch):
     inout.write_text(json.dumps({
         "batch": BATCH, "deal": 88001, "identifier": 1001,
         "volume": 0.10, "entry": 2, "intent": CID
-    }) + "\\n", encoding="utf-8")
+    }) + "\n", encoding="utf-8")
     offsets = {BATCH: 0}
     ctx = _FakeCtx(str(ev_path), offsets)
 
