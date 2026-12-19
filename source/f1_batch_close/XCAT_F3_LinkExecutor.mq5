@@ -934,26 +934,32 @@ void AppendDealEvidence(ulong dealTicket, long dealTimeMsc, long dealEntry,
 
 // PR-1E：INOUT 反手成交只读审计（append-only）。记录 deal_ticket/position_identifier/
 // deal_volume/entry/batch/cid；绝不并入 DEALS_EVIDENCE_FILE 的平仓量核销。
-void AppendInoutAudit(ulong dealTicket, long dealTimeMsc, long dealEntry,
-                      long dealType, double dealVolume, long dealPositionId,
-                      int intentIdx) {
+bool AppendInoutAudit(ulong dealTicket, long dealTimeMsc, long dealEntry,
+                       long dealType, double dealVolume, long dealPositionId,
+                       int intentIdx) {
    int fh = FileOpen(DEALS_INOUT_AUDIT_FILE, FILE_READ|FILE_WRITE|FILE_TXT|FILE_ANSI|FILE_CSV, '\n');
-   if(fh == INVALID_HANDLE) return;
+   if(fh == INVALID_HANDLE) {
+      Print("F3LINK: INOUT 审计文件无法打开 err=", GetLastError());
+      return(false);
+   }
    FileSeek(fh, 0, SEEK_END);
-   string cid = (intentIdx >= 0 && intentIdx < g_intentCount) ? g_intentIds[intIdx] : "";
+   string cid = (intentIdx >= 0 && intentIdx < g_intentCount) ? g_intentIds[intentIdx] : "";
    string line = StringFormat(
       "{\"schema\":%d,\"kind\":\"INOUT\",\"batch\":\"%s\",\"intent\":\"%s\","
       "\"identifier\":%I64u,\"deal\":%I64u,\"entry\":%d,\"type\":%d,"
       "\"volume\":%.8f,\"time_msc\":%I64d}",
       DEALS_EVIDENCE_SCHEMA, g_pendingBatch, cid, dealPositionId,
       dealTicket, (int)dealEntry, (int)dealType, dealVolume, dealTimeMsc);
-   FileWrite(fh, line);
-   FileWrite(fh, "\n");
+   uint n1 = FileWrite(fh, line);
+   uint n2 = FileWrite(fh, "\n");
    FileFlush(fh);
    FileClose(fh);
-   Print("F3LINK: ⚠ INOUT 反手成交已审计 deal=", dealTicket,
-         " identifier=", dealPositionId, " volume=", dealVolume,
-         "（不计入平仓量, 需人工核实是否反手）");
+   bool ok = (n1 > 0 && n2 > 0);
+   if(!ok) Print("F3LINK: INOUT 审计写入失败 deal=", dealTicket, " err=", GetLastError());
+   else Print("F3LINK: ⚠ INOUT 反手成交已审计 deal=", dealTicket,
+              " identifier=", dealPositionId, " volume=", dealVolume,
+              "（不计入平仓量, 本批转 FROZEN/UNKNOWN 待人工核实）");
+   return(ok);
 }
 
 //+------------------------------------------------------------------+
@@ -1816,7 +1822,16 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
       long   itime = (long)HistoryDealGetInteger(dt, DEAL_TIME_MSC);
       long   itype = (long)HistoryDealGetInteger(dt, DEAL_TYPE);
       double ivol  = (double)HistoryDealGetDouble(dt, DEAL_VOLUME);
-      AppendInoutAudit(dt, itime, entry, itype, ivol, posId, idx);
+      bool auditOk = AppendInoutAudit(dt, itime, entry, itype, ivol, posId, idx);
+      // INOUT 代表旧仓退出+反向仓建立：无论审计写入成功与否，本批立即冻结。
+      // 写入成功由 daemon 读审计并转 UNKNOWN；写入失败则 EA 自身持久化 freeze marker。
+      g_state = "FROZEN";
+      g_recoveryUnknown = true;
+      g_callAuthRequested = true;
+      if(!WalSetFreezeMarker())
+         Print("F3LINK: INOUT freeze marker 落盘失败；内存仍冻结，DB/worker fence 必须保持 UNKNOWN");
+      Print("F3LINK: INOUT 触发本批冻结 auditOk=", auditOk,
+            " batch=", g_walBatchId, " identifier=", posId);
       return;   // 不继续走 OUT 的平仓累加与 NDJSON 写入
    }
 
