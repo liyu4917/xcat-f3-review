@@ -293,7 +293,7 @@ def persist_ndjson_rejections(evidence_path: str, batch_id: str, terminal_id: st
                                separators=(",", ":"), default=str)
         payload["event_id"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
         rows.append((payload["event_id"], json.dumps(
-            payload, ensure_ascii=False, sort_keys=True, default=str) + "\\n"))
+            payload, ensure_ascii=False, sort_keys=True, default=str) + "\n"))
     try:
         os.makedirs(os.path.dirname(audit_path), exist_ok=True)
         existing = set()
@@ -307,7 +307,7 @@ def persist_ndjson_rejections(evidence_path: str, batch_id: str, terminal_id: st
                     except (ValueError, TypeError):
                         # 已损坏的审计行不能被静默修复或覆盖；拒绝推进 offset。
                         return False, "REJECTION_AUDIT_CONTAINS_CORRUPT_LINE"
-        with open(audit_path, "a", encoding="utf-8", newline="\\n") as dst:
+        with open(audit_path, "a", encoding="utf-8", newline="\n") as dst:
             for event_id, line in rows:
                 if event_id not in existing:
                     dst.write(line)
