@@ -363,3 +363,20 @@ def test_mql5_archive_reuse_requires_completed_state():
     assert "state == WAL_ST_COMPLETED" in src
     assert "WalArchiveIsCompletedForBatch(dst, batch)" in src
     assert "WalArchiveIsCompletedForBatch(dst, expected_batch)" in src
+
+
+
+def test_simea_refuses_to_promote_old_prepared_archive(tmp_path):
+    """同批合法 PREPARED 归档不得因新 WAL 写成 COMPLETED 而被提升为终态。"""
+    wal = str(tmp_path / "wal.csv")
+    ea = SimEA(BatchChannel(MemoryBackend()), wal_path=wal)
+    _seed(ea, BATCH)
+    assert ea._wal_persist(BATCH, "PREPARED") is True
+    stale_archive = ea.archive_path_for(BATCH)
+    os.replace(wal, stale_archive)
+    parsed = ea._wal_validate(stale_archive, BATCH)
+    assert parsed is not None and parsed[0] == "PREPARED"
+
+    assert ea._wal_archive_completed(BATCH) is False
+    assert os.path.exists(stale_archive), "冲突归档证据必须保留，不得覆盖"
+    assert ea._read_marker_batch(ea.archive_done_marker_path, ea.DONE_PREFIX) == ""
