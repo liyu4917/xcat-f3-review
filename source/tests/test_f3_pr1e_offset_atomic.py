@@ -383,7 +383,7 @@ def test_simea_refuses_to_promote_old_prepared_archive(tmp_path):
 
 
 
-def test_inout_reversal_forces_unknown_and_holds_offset(tmp_path):
+def test_inout_reversal_forces_unknown_and_holds_offset(tmp_path, monkeypatch):
     """INOUT 反手不能按纯 OUT 或 ticket 消失推断全平；必须 UNKNOWN 隔离。"""
     db = Database(":memory:")
     repo = Repo(db)
@@ -399,14 +399,15 @@ def test_inout_reversal_forces_unknown_and_holds_offset(tmp_path):
     ctx = _FakeCtx(str(ev_path), offsets)
 
     import app.f3_executor_daemon as daemon
+    marked = []
+    monkeypatch.setattr(daemon, "mark_owner",
+                        lambda _db, _bid, state, **kw: marked.append(state))
     result = daemon.reconcile_batch_with_mt5(
         db, repo, BATCH, TID,
         ticket_rows=[{"position_ticket": 111, "position_identifier": 1001,
                       "target_volume_units": 10, "volume_step": 0.01,
                       "mapping_id": 0, "lease_version": 1}],
         mt5_ctx=ctx)
-    owner = db.query_one(
-        "SELECT execution_owner FROM batch_close_orders WHERE batch_id=?", (BATCH,))
     assert result["reason"] == "INOUT_REVERSAL_REQUIRES_MANUAL_RECONCILIATION"
-    assert owner["execution_owner"] == daemon.OWNER_UNKNOWN
+    assert marked == [daemon.OWNER_UNKNOWN]
     assert offsets[BATCH] == 0
