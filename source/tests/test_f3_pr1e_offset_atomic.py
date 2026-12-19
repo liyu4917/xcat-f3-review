@@ -323,12 +323,12 @@ def test_corrupt_rejection_audit_blocks_offset_advance(tmp_path):
     ev = tmp_path / "deals.ndjson"
     ev.write_text("", encoding="utf-8")
     audit = tmp_path / "xcat_f3_rejected_evidence.ndjson"
-    audit.write_text("{broken-json\\n", encoding="utf-8")
+    audit.write_text("{broken-json\n", encoding="utf-8")
     ok, reason = persist_ndjson_rejections(
         str(ev), BATCH, TID, [{"reason": "bad json", "offset": 20}])
     assert ok is False
     assert "CORRUPT_LINE" in reason
-    assert audit.read_text(encoding="utf-8") == "{broken-json\\n"
+    assert audit.read_text(encoding="utf-8") == "{broken-json\n"
 
 
 def test_rejection_audit_failure_holds_ndjson_offset(tmp_path, monkeypatch):
@@ -338,7 +338,7 @@ def test_rejection_audit_failure_holds_ndjson_offset(tmp_path, monkeypatch):
     _setup_submitted(db, repo)
     ev_path = tmp_path / "ev.ndjson"
     # 完整行但 schema 错误，解析器会拒绝并建议越过该行。
-    ev_path.write_text(json.dumps({"schema": 99, "batch": BATCH}) + "\\n",
+    ev_path.write_text(json.dumps({"schema": 99, "batch": BATCH}) + "\n",
                        encoding="utf-8")
     offsets = {BATCH: 0}
     ctx = _FakeCtx(str(ev_path), offsets)
