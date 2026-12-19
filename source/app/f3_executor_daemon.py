@@ -410,10 +410,25 @@ def reconcile_batch_with_mt5(db, repo, batch_id: str, terminal_id: str,
     if getattr(mt5_ctx, "evidence_path", None):
         inout_alerts = load_inout_alerts(mt5_ctx.evidence_path, batch_id)
         for _a in inout_alerts:
-            log.warning("F3 INOUT reversal alert: batch=%s deal=%s identifier=%s volume=%s "
-                        "entry=%s (NOT counted as close; verify position)",
-                        batch_id, _a["deal"], _a["position_identifier"],
-                        _a["deal_volume"], _a["entry"])
+            log.error("F3 INOUT reversal requires manual reconciliation: batch=%s deal=%s "
+                      "identifier=%s volume=%s entry=%s",
+                      batch_id, _a["deal"], _a["position_identifier"],
+                      _a["deal_volume"], _a["entry"])
+
+    # INOUT 同时包含旧仓退出与反向仓建立，不能当作纯 OUT 平仓量。
+    # 即使旧 position_ticket 已消失，也不能据此推断该仓位生命周期已结束。
+    # 出现任何本批 INOUT，直接隔离为 UNKNOWN；不推进 NDJSON offset、不释放租约、
+    # 不调用 EA COMPLETE。待人工核实反向仓/position_identifier 后再走受控恢复。
+    if inout_alerts:
+        detail = "INOUT reversal evidence requires manual review: " + json.dumps(
+            inout_alerts, ensure_ascii=False, sort_keys=True, default=str)[:1200]
+        try:
+            mark_owner(db, batch_id, OWNER_UNKNOWN, last_error=detail)
+        except Exception as exc:
+            log.exception("cannot persist INOUT UNKNOWN fence batch=%s: %s", batch_id, exc)
+            _frozen_fallback(batch_id, OWNER_UNKNOWN, RuntimeError(detail), exc)
+        return {"ok": False, "reason": "INOUT_REVERSAL_REQUIRES_MANUAL_RECONCILIATION",
+                "inout_alerts": inout_alerts, "offset_held": True}
 
     for r in ticket_rows:
         tk = int(r["position_ticket"])
