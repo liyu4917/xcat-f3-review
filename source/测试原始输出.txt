@@ -1,0 +1,15 @@
+命令：
+python -m pytest tests/test_f3_daemon_reconcile.py tests/test_f3_pr1d_fault_injection.py tests/test_f3_pr1e_offset_atomic.py f1_batch_close/test_f1_handoff.py f1_batch_close/test_f2_shm.py f1_batch_close/test_f3_acceptance.py f1_batch_close/test_f3_disk_unwritable.py f1_batch_close/test_f3_freeze_marker.py f1_batch_close/test_f3_frozen_gate.py f1_batch_close/test_f3_gpt3.py f1_batch_close/test_f3_gpt4.py f1_batch_close/test_f3_gpt5.py f1_batch_close/test_f3_link.py f1_batch_close/test_f4_reconcile.py
+
+输出：
+........................................................................ [ 27%]
+........................................................................ [ 55%]
+........................................................................ [ 83%]
+............................................                             [100%]
+260 passed in 13.14s
+
+语法检查：
+命令：python -m compileall -q app f1_batch_close tests cross main.py cross_main.py
+输出：STDOUT: '' / STDERR: ''
+RETURN_CODE 0
+PY_COMPILE_OK

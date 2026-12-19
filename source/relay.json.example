@@ -1,0 +1,21 @@
+{
+  "host": "0.0.0.0",
+  "port": 8766,
+  "token": "改成你自己的随机长字符串_每个信号源一个",
+  "cert_file": "",
+  "key_file": "",
+  "queue_max": 2048,
+  "master_login": 0,
+  "master_tid": "",
+  "directory_url": "",
+  "directory_token": "",
+  "advertise_ip": "",
+  "snapshot_interval": 5,
+  "enforce_subscription": false,
+  "subscription_public_key": "",
+  "enforce_token": false,
+  "relay_api_url": "",
+  "relay_api_key": "",
+  "relay_source_key": "",
+  "relay_sync_interval": 120
+}

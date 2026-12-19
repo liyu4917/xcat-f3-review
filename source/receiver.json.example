@@ -1,0 +1,17 @@
+{
+  "url": "ws://你的VPS公网IP:8766",
+  "token": "与relay.json相同的token",
+  "credential": "",
+  "sub_token": "从会员站「订阅令牌」复制；relay 开启令牌门禁时必填",
+  "member_api_url": "https://xcatfx.com；券商优惠锁账号时，填从账号会用此地址查令牌绑定的账号",
+  "source_id": "VPS01",
+  "master_login": 0,
+  "ca_file": "",
+  "reconnect_sec": 2.0,
+  "ping_interval": 20.0,
+  "pause_on_gap": true,
+  "verify_master_login": true,
+  "directory_url": "",
+  "directory_token": "",
+  "auto_connect_directory": true
+}
