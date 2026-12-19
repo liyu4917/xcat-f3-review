@@ -578,6 +578,23 @@ string WalArchivePath(string batch) {
    return(WAL_FILE + "." + batch + WAL_ARCHIVE_SUFFIX);
 }
 
+// PR-1F：复用既有归档前必须证明它本身是同批 COMPLETED 快照。
+// WalValidateFile 只证明格式/checksum 合法，不代表业务状态已完成；
+// 否则同批旧 PREPARED/GRANTED .done 会被错误提升为最终态。
+bool WalArchiveIsCompletedForBatch(string fname, string expected_batch) {
+   if(StringLen(expected_batch) < 8 || !WalValidateFile(fname, false)) return(false);
+   int fh = FileOpen(fname, FILE_READ|FILE_TXT|FILE_ANSI);
+   if(fh == INVALID_HANDLE) return(false);
+   string header = FileReadString(fh);
+   FileClose(fh);
+   string hf[];
+   if(StringSplit(header, '|', hf) != 6) return(false);
+   int state = -1;
+   if(hf[0] != "WAL2" || hf[1] != expected_batch ||
+      !WalParseSmall(hf[2], WAL_ST_COMPLETED, state)) return(false);
+   return(state == WAL_ST_COMPLETED);
+}
+
 // PR-1D/PR-1E：写"归档完成"标记, 内容绑定 batch_id（"F3_ARCHIVE_DONE|<batch>"）。
 // 语义：它一旦存在且 batch 与合法 .done 快照一致, 即为"本批已完成归档"的权威终态证据,
 // 只优先于"同一批次"的 freeze marker 残留。幂等（同 batch）。
@@ -609,15 +626,8 @@ bool WalArchiveFinalized(string expected_batch) {
    if(markerBatch != expected_batch) return(false);
    string dst = WalArchivePath(expected_batch);
    if(!FileIsExist(dst)) return(false);
-   if(!WalValidateFile(dst, false)) return(false);
-   // ③ 显式核对归档快照首行 batch（防御 marker 被篡改为指向另一批次的合法归档）
-   int fh = FileOpen(dst, FILE_READ|FILE_TXT|FILE_ANSI);
-   if(fh == INVALID_HANDLE) return(false);
-   string header = FileReadString(fh);
-   FileClose(fh);
-   string hf[];
-   if(StringSplit(header, '|', hf) != 6) return(false);
-   return(hf[0] == "WAL2" && hf[1] == expected_batch);
+   // ③ 必须同时满足 checksum 合法、batch 相同、state=COMPLETED。
+   return(WalArchiveIsCompletedForBatch(dst, expected_batch));
 }
 
 // PR-1E：幂等补清归档后应消失的残留——但冻结标记只清"同一批次"的残留。
@@ -670,11 +680,11 @@ bool WalArchiveCompleted() {
    // 2) 归档正式 WAL：按 batch 唯一命名，绝不删除任何旧批次归档（可追溯身份证据）。
    //    若目标归档已存在：仅当它本就是本批合法 COMPLETED 快照时幂等跳过；否则拒绝覆盖。
    if(FileIsExist(dst)) {
-      if(!WalValidateFile(dst, false)) {
-         Print("F3LINK: 目标归档已存在但校验失败, 拒绝覆盖 batch=", batch);
+      if(!WalArchiveIsCompletedForBatch(dst, batch)) {
+         Print("F3LINK: 目标归档存在但不是同批 COMPLETED 快照, 拒绝覆盖/收口 batch=", batch);
          return(false);
       }
-      // 存在且合法：视为本批已归档（可能是上次崩在 done marker 之前），跳过 FileMove。
+      // 存在且确为同批 COMPLETED：视为上次崩在 done marker 之前，跳过 FileMove。
       Print("F3LINK: 归档已存在且合法, 幂等跳过 FileMove batch=", batch);
    } else {
       if(!FileIsExist(WAL_FILE)) {
