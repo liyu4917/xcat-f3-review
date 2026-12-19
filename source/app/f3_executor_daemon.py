@@ -156,6 +156,8 @@ def _frozen_fallback(batch_id: str, state: str, original: BaseException,
                 "original": f"{type(original).__name__}: {original}"[:1000],
                 "diagnosis_error": str(diag)[:500],
             }, ensure_ascii=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
         log.error("F3 batch %s diagnosis persisted to fallback file", batch_id)
     except Exception:
         log.critical("F3 batch %s: diagnosis write AND fallback both failed", batch_id)
@@ -320,8 +322,8 @@ def persist_ndjson_rejections(evidence_path: str, batch_id: str, terminal_id: st
 
 
 def load_inout_alerts(evidence_path: str, batch_id: str) -> list[dict]:
-    """PR-1E：读取 EA 的 INOUT 反手审计（与 NDJSON 证据同目录）, 返回属于本批的记录。
-    仅用于只读告警/审计：INOUT 不计入平仓量, 也不改变 F4 判定（position_gone 兜底仍生效）。
+    """读取 EA 的 INOUT 反手审计。损坏/字段不完整/读取失败都触发 UNKNOWN。
+    本批存在 INOUT 时必须人工核实，绝不把 ticket 消失当作原仓生命周期结束。
     """
     if not evidence_path:
         return []
