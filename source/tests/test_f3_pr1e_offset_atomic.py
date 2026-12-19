@@ -272,10 +272,15 @@ def test_mql5_inout_audit_not_counted():
     """PR-1E：INOUT 写独立审计而非平仓证据。"""
     src = _mql5_src()
     assert 'DEALS_INOUT_AUDIT_FILE' in src, "必须有 INOUT 独立审计文件"
-    assert 'void AppendInoutAudit' in src
+    assert 'bool AppendInoutAudit' in src
     assert 'isInout' in src and 'AppendInoutAudit(dt' in src
-    # INOUT 分支必须 return（不进入 OUT 的平仓累加）
-    assert 'if(isInout) {' in src and 'return;   // 不继续走 OUT' in src
+    # INOUT 分支必须先审计、再冻结，并 return（不进入 OUT 平仓量累加）
+    inout_at = src.index('if(isInout) {')
+    inout_body = src[inout_at:src.index('// deal_ticket 去重', inout_at)]
+    assert 'g_state = "FROZEN"' in inout_body
+    assert 'g_recoveryUnknown = true' in inout_body
+    assert 'WalSetFreezeMarker()' in inout_body
+    assert 'return;   // 不继续走 OUT' in inout_body
 
 
 # ==================== ACK 审计保证级别 ====================
@@ -410,5 +415,32 @@ def test_inout_reversal_forces_unknown_and_holds_offset(tmp_path, monkeypatch):
                       "mapping_id": 0, "lease_version": 1}],
         mt5_ctx=ctx)
     assert result["reason"] == "INOUT_REVERSAL_REQUIRES_MANUAL_RECONCILIATION"
+    assert marked == [daemon.OWNER_UNKNOWN]
+    assert offsets[BATCH] == 0
+
+
+
+def test_malformed_inout_audit_forces_unknown(tmp_path, monkeypatch):
+    """INOUT 审计损坏不能静默忽略，否则存在反手被误判全平的风险。"""
+    db = Database(":memory:")
+    repo = Repo(db)
+    _setup_submitted(db, repo)
+    ev_path = tmp_path / "ev.ndjson"
+    ev_path.write_text("", encoding="utf-8")
+    inout = tmp_path / "xcat_f3_inout_audit.ndjson"
+    inout.write_text("{not-json\\n", encoding="utf-8")
+    offsets = {BATCH: 0}
+    ctx = _FakeCtx(str(ev_path), offsets)
+    import app.f3_executor_daemon as daemon
+    marked = []
+    monkeypatch.setattr(daemon, "mark_owner",
+                        lambda _db, _bid, state, **kw: marked.append(state))
+    result = daemon.reconcile_batch_with_mt5(
+        db, repo, BATCH, TID,
+        ticket_rows=[{"position_ticket": 111, "position_identifier": 1001,
+                      "target_volume_units": 10, "volume_step": 0.01,
+                      "mapping_id": 0, "lease_version": 1}],
+        mt5_ctx=ctx)
+    assert result["reason"] == "INOUT_AUDIT_UNREADABLE_FAIL_CLOSED"
     assert marked == [daemon.OWNER_UNKNOWN]
     assert offsets[BATCH] == 0
