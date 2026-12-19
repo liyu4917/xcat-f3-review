@@ -304,9 +304,13 @@ def test_rejection_audit_is_fsynced_and_idempotent(tmp_path, monkeypatch):
     from app.f3_executor_daemon import persist_ndjson_rejections
     ev = tmp_path / "deals.ndjson"
     ev.write_text("", encoding="utf-8")
+    import os
+    fsynced = []
+    monkeypatch.setattr(os, "fsync", lambda fd: fsynced.append(fd))
     rejected = [{"reason": "schema mismatch", "offset": 128, "line": 4}]
     ok, audit_path = persist_ndjson_rejections(str(ev), BATCH, TID, rejected)
     assert ok is True
+    assert len(fsynced) == 1, "拒绝审计必须调用 fsync 后才能推进 offset"
     audit = tmp_path / "xcat_f3_rejected_evidence.ndjson"
     assert audit_path == str(audit)
     rows = [json.loads(x) for x in audit.read_text(encoding="utf-8").splitlines()]
