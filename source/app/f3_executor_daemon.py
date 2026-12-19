@@ -330,24 +330,39 @@ def load_inout_alerts(evidence_path: str, batch_id: str) -> list[dict]:
         return []
     out = []
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
+        with open(path, "r", encoding="utf-8", errors="strict") as f:
+            for lineno, line in enumerate(f, start=1):
                 line = line.strip()
                 if not line:
                     continue
                 try:
                     o = json.loads(line)
-                except (ValueError, TypeError):
+                except (ValueError, TypeError) as exc:
+                    raise ValueError(f"INOUT audit JSON invalid at line {lineno}") from exc
+                # 审计文件损坏/字段不完整时不能静默忽略，否则可能把反手误判成平仓完成。
+                try:
+                    schema = int(o["schema"])
+                    kind = str(o["kind"])
+                    row_batch = str(o["batch"])
+                    deal = int(o["deal"])
+                    identifier = int(o["identifier"])
+                    entry = int(o["entry"])
+                    volume = float(o["volume"])
+                    intent = str(o["intent"])
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise ValueError(f"INOUT audit fields invalid at line {lineno}") from exc
+                if (schema != 1 or kind != "INOUT" or len(row_batch) < 8 or
+                        deal <= 0 or identifier <= 0 or entry != 2 or volume <= 0):
+                    raise ValueError(f"INOUT audit values invalid at line {lineno}")
+                if row_batch != batch_id:
                     continue
-                if str(o.get("batch", "")) != batch_id:
-                    continue
-                out.append({"deal_ticket": o.get("deal"),
-                            "position_identifier": o.get("identifier"),
-                            "deal_volume": o.get("volume"),
-                            "entry": o.get("entry"),
-                            "intent": o.get("intent")})
-    except OSError:
-        pass
+                out.append({"deal_ticket": deal,
+                            "position_identifier": identifier,
+                            "deal_volume": volume,
+                            "entry": entry,
+                            "intent": intent})
+    except OSError as exc:
+        raise RuntimeError(f"INOUT audit read failed: {type(exc).__name__}") from exc
     return out
 
 
@@ -408,11 +423,22 @@ def reconcile_batch_with_mt5(db, repo, batch_id: str, terminal_id: str,
     # PR-1E：INOUT 反手只读告警——按 identifier 关联本批, 记录证据但不并入平仓量。
     inout_alerts = []
     if getattr(mt5_ctx, "evidence_path", None):
-        inout_alerts = load_inout_alerts(mt5_ctx.evidence_path, batch_id)
+        try:
+            inout_alerts = load_inout_alerts(mt5_ctx.evidence_path, batch_id)
+        except Exception as exc:
+            detail = f"INOUT audit unreadable/invalid: {type(exc).__name__}: {exc}"[:1200]
+            try:
+                mark_owner(db, batch_id, OWNER_UNKNOWN, last_error=detail)
+            except Exception as write_exc:
+                log.exception("cannot persist INOUT audit failure fence batch=%s", batch_id)
+                _frozen_fallback(db, batch_id, OWNER_UNKNOWN,
+                                 RuntimeError(detail), write_exc)
+            return {"ok": False, "reason": "INOUT_AUDIT_UNREADABLE_FAIL_CLOSED",
+                    "error": detail, "offset_held": True}
         for _a in inout_alerts:
             log.error("F3 INOUT reversal requires manual reconciliation: batch=%s deal=%s "
                       "identifier=%s volume=%s entry=%s",
-                      batch_id, _a["deal"], _a["position_identifier"],
+                      batch_id, _a["deal_ticket"], _a["position_identifier"],
                       _a["deal_volume"], _a["entry"])
 
     # INOUT 同时包含旧仓退出与反向仓建立，不能当作纯 OUT 平仓量。
