@@ -366,7 +366,10 @@ class SimEA:
         # 2) 归档：按 batch 唯一命名。若目标已存在且合法 → 幂等跳过; 绝不删除其他批次归档。
         try:
             if os.path.exists(dst):
-                if self._wal_validate(dst, batch_id) is None:
+                parsed_existing = self._wal_validate(dst, batch_id)
+                # 与 MQL5 WalArchiveIsCompletedForBatch 同构：
+                # checksum/格式合法仍不够，旧归档必须确实是同批 COMPLETED。
+                if parsed_existing is None or parsed_existing[0] != "COMPLETED":
                     return False
             else:
                 if not os.path.exists(self.wal_path):
