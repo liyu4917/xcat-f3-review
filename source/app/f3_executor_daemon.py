@@ -431,7 +431,7 @@ def reconcile_batch_with_mt5(db, repo, batch_id: str, terminal_id: str,
                 mark_owner(db, batch_id, OWNER_UNKNOWN, last_error=detail)
             except Exception as write_exc:
                 log.exception("cannot persist INOUT audit failure fence batch=%s", batch_id)
-                _frozen_fallback(db, batch_id, OWNER_UNKNOWN,
+                _frozen_fallback(batch_id, OWNER_UNKNOWN,
                                  RuntimeError(detail), write_exc)
             return {"ok": False, "reason": "INOUT_AUDIT_UNREADABLE_FAIL_CLOSED",
                     "error": detail, "offset_held": True}
