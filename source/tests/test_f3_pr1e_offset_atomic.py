@@ -380,3 +380,33 @@ def test_simea_refuses_to_promote_old_prepared_archive(tmp_path):
     assert ea._wal_archive_completed(BATCH) is False
     assert os.path.exists(stale_archive), "冲突归档证据必须保留，不得覆盖"
     assert ea._read_marker_batch(ea.archive_done_marker_path, ea.DONE_PREFIX) == ""
+
+
+
+def test_inout_reversal_forces_unknown_and_holds_offset(tmp_path):
+    """INOUT 反手不能按纯 OUT 或 ticket 消失推断全平；必须 UNKNOWN 隔离。"""
+    db = Database(":memory:")
+    repo = Repo(db)
+    _setup_submitted(db, repo)
+    ev_path = tmp_path / "ev.ndjson"
+    ev_path.write_text("", encoding="utf-8")
+    inout = tmp_path / "xcat_f3_inout_audit.ndjson"
+    inout.write_text(json.dumps({
+        "batch": BATCH, "deal": 88001, "identifier": 1001,
+        "volume": 0.10, "entry": 2, "intent": CID
+    }) + "\\n", encoding="utf-8")
+    offsets = {BATCH: 0}
+    ctx = _FakeCtx(str(ev_path), offsets)
+
+    import app.f3_executor_daemon as daemon
+    result = daemon.reconcile_batch_with_mt5(
+        db, repo, BATCH, TID,
+        ticket_rows=[{"position_ticket": 111, "position_identifier": 1001,
+                      "target_volume_units": 10, "volume_step": 0.01,
+                      "mapping_id": 0, "lease_version": 1}],
+        mt5_ctx=ctx)
+    owner = db.query_one(
+        "SELECT execution_owner FROM batch_close_orders WHERE batch_id=?", (BATCH,))
+    assert result["reason"] == "INOUT_REVERSAL_REQUIRES_MANUAL_RECONCILIATION"
+    assert owner["execution_owner"] == daemon.OWNER_UNKNOWN
+    assert offsets[BATCH] == 0
