@@ -428,7 +428,7 @@ def test_malformed_inout_audit_forces_unknown(tmp_path, monkeypatch):
     ev_path = tmp_path / "ev.ndjson"
     ev_path.write_text("", encoding="utf-8")
     inout = tmp_path / "xcat_f3_inout_audit.ndjson"
-    inout.write_text("{not-json\\n", encoding="utf-8")
+    inout.write_text("{not-json\n", encoding="utf-8")
     offsets = {BATCH: 0}
     ctx = _FakeCtx(str(ev_path), offsets)
     import app.f3_executor_daemon as daemon
