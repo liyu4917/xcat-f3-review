@@ -739,6 +739,7 @@ bool WalSetFreezeMarker() {
    // 那会让新批次的冻结事实丢失（旧批次标记被视为幂等命中, 内容 batch 与新批不符）。
    // 处理：读取现有 batch; 相同→幂等返回; 不同→覆盖为当前批次（新冻结事实优先）。
    string want = g_walBatchId;
+   if(StringLen(want) < 8) want = g_pendingBatch;  // 兜底绑定当前正在处理的批次
    if(FileIsExist(WAL_FREEZE_MARKER)) {
       string oldBatch = WalReadMarkerBatch(WAL_FREEZE_MARKER, WAL_FREEZE_PREFIX);
       if(oldBatch == want && want != "") return(true);
@@ -1636,8 +1637,9 @@ int OnInit() {
    string freezeBatch = WalReadMarkerBatch(WAL_FREEZE_MARKER, WAL_FREEZE_PREFIX);
    bool finalized = WalArchiveFinalized(doneBatch);
    // 冻结标记若属于"另一批次"，终态不得覆盖它（新批次的冻结事实优先）。
-   bool freezeIsOtherBatch = freezeMarked && freezeBatch != "" && doneBatch != "" \
-                             && freezeBatch != doneBatch;
+   // marker 格式损坏/无法解析时也必须按“非同批”处理；未知身份绝不能被旧 done 证据清除。
+   bool freezeIsOtherBatch = freezeMarked &&
+                             (freezeBatch == "" || doneBatch == "" || freezeBatch != doneBatch);
    if(finalized && !freezeIsOtherBatch) {
       WalClearStaleAfterArchive(doneBatch);   // 只清同批残留, 不动其他批次冻结
       g_state = "IDLE";
