@@ -354,7 +354,8 @@ def load_inout_alerts(evidence_path: str, batch_id: str) -> list[dict]:
                 except (KeyError, TypeError, ValueError) as exc:
                     raise ValueError(f"INOUT audit fields invalid at line {lineno}") from exc
                 if (schema != 1 or kind != "INOUT" or len(row_batch) < 8 or
-                        deal <= 0 or identifier <= 0 or entry != 2 or volume <= 0):
+                        len(intent) < 8 or deal <= 0 or identifier <= 0 or
+                        entry != 2 or volume <= 0):
                     raise ValueError(f"INOUT audit values invalid at line {lineno}")
                 if row_batch != batch_id:
                     continue
