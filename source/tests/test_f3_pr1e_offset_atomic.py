@@ -392,6 +392,7 @@ def test_inout_reversal_forces_unknown_and_holds_offset(tmp_path, monkeypatch):
     ev_path.write_text("", encoding="utf-8")
     inout = tmp_path / "xcat_f3_inout_audit.ndjson"
     inout.write_text(json.dumps({
+        "schema": 1, "kind": "INOUT",
         "batch": BATCH, "deal": 88001, "identifier": 1001,
         "volume": 0.10, "entry": 2, "intent": CID
     }) + "\n", encoding="utf-8")
