@@ -253,9 +253,11 @@ def test_mql5_archive_marker_bound_to_batch():
     assert 'WAL_DONE_PREFIX + batch' in src, "done marker 必须绑定 batch"
     assert 'WAL_FREEZE_PREFIX + want' in src, "freeze marker 必须绑定 batch"
     assert 'string WalArchivePath(string batch)' in src, "归档必须按 batch 唯一命名"
-    # 终态判定要核对 marker batch 与归档首行 batch
-    assert 'markerBatch != expected_batch' in src
-    assert 'hf[1] == expected_batch' in src, "归档快照首行 batch 必须核对"
+    # 终态判定要核对 done marker batch；归档 helper 以否定式拒绝 batch 不匹配。
+    assert 'markerBatch != expected_batch' in src, "done marker 必须与目标 batch 一致"
+    assert 'hf[1] != expected_batch' in src, "归档快照首行 batch 不匹配必须拒绝"
+    assert 'hf[0] != "WAL2"' in src, "归档必须验证 WAL 格式头"
+    assert 'state == WAL_ST_COMPLETED' in src, "归档状态必须为 COMPLETED"
     # 归档不得删除旧批次文件
     assert 'FileIsExist(dst) && !FileDelete(dst)' not in src, "不得再删旧 .done 覆盖历史证据"
 
