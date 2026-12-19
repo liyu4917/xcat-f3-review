@@ -267,6 +267,58 @@ def deal_units_from_volume(volume: float, step: float, provided=None) -> int:
     return max(1, int(round(volume / step)))
 
 
+def persist_ndjson_rejections(evidence_path: str, batch_id: str, terminal_id: str,
+                               rejected: list[dict]) -> tuple[bool, str]:
+    """把 NDJSON 永久拒收/解析拒绝写入独立 append-only 审计，再允许推进消费游标。
+
+    每条记录带稳定 event_id；重试时先扫描已有 ID，避免 offset 未提交导致审计重复。
+    flush + fsync 成功才返回 True。任何 I/O 错误都返回 False，调用方必须保持旧 offset。
+    """
+    if not rejected:
+        return True, ""
+    if not evidence_path:
+        return False, "NO_EVIDENCE_PATH_FOR_REJECTION_AUDIT"
+    import hashlib
+    audit_path = os.path.join(os.path.dirname(os.path.abspath(evidence_path)),
+                              "xcat_f3_rejected_evidence.ndjson")
+    rows = []
+    for item in rejected:
+        payload = {
+            "schema": 1,
+            "batch_id": str(batch_id),
+            "terminal_id": str(terminal_id),
+            "rejection": item,
+        }
+        canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                               separators=(",", ":"), default=str)
+        payload["event_id"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        rows.append((payload["event_id"], json.dumps(
+            payload, ensure_ascii=False, sort_keys=True, default=str) + "\\n"))
+    try:
+        os.makedirs(os.path.dirname(audit_path), exist_ok=True)
+        existing = set()
+        if os.path.exists(audit_path):
+            with open(audit_path, "r", encoding="utf-8", errors="replace") as src:
+                for line in src:
+                    try:
+                        event_id = json.loads(line).get("event_id")
+                        if event_id:
+                            existing.add(str(event_id))
+                    except (ValueError, TypeError):
+                        # 已损坏的审计行不能被静默修复或覆盖；拒绝推进 offset。
+                        return False, "REJECTION_AUDIT_CONTAINS_CORRUPT_LINE"
+        with open(audit_path, "a", encoding="utf-8", newline="\\n") as dst:
+            for event_id, line in rows:
+                if event_id not in existing:
+                    dst.write(line)
+                    existing.add(event_id)
+            dst.flush()
+            os.fsync(dst.fileno())
+        return True, audit_path
+    except OSError as exc:
+        return False, f"REJECTION_AUDIT_WRITE_FAILED:{type(exc).__name__}:{exc}"
+
+
 def load_inout_alerts(evidence_path: str, batch_id: str) -> list[dict]:
     """PR-1E：读取 EA 的 INOUT 反手审计（与 NDJSON 证据同目录）, 返回属于本批的记录。
     仅用于只读告警/审计：INOUT 不计入平仓量, 也不改变 F4 判定（position_gone 兜底仍生效）。
@@ -437,9 +489,20 @@ def reconcile_batch_with_mt5(db, repo, batch_id: str, terminal_id: str,
                 # 无法归因到本批的成交（其他 EA/手动/历史）→ 不记入本批
                 continue
 
-    # PR-1E【原子消费提交点】：只有本轮所有 NDJSON 证据都已成功入账或永久拒收后,
-    # 才推进消费游标到 load_deal_evidence 返回的安全边界 new_off。任一 record_deal
-    # 抛临时异常 → ndjson_all_committed=False → 游标停在 off, 下轮从 off 重读重试。
+    # PR-1F：拒绝证据必须先持久化审计，再允许提交消费游标。
+    # ReconcileError 属永久拒收，但不能只留在内存；解析拒绝与语义拒绝统一 fsync。
+    # 若审计文件不可写/含损坏行，保持旧 offset，下轮重读，不丢失拒绝证据。
+    rejection_audit_ok = True
+    rejection_audit_path = ""
+    if mt5_ctx is not None and getattr(mt5_ctx, "evidence_path", None) and ndjson_rejected:
+        rejection_audit_ok, rejection_audit_path = persist_ndjson_rejections(
+            mt5_ctx.evidence_path, batch_id, terminal_id, ndjson_rejected)
+        if not rejection_audit_ok:
+            ndjson_all_committed = False
+            log.error("NDJSON rejection audit failed; holding offset batch=%s reason=%s",
+                      batch_id, rejection_audit_path)
+
+    # 只有成交入账成功 + 永久拒绝审计已 fsync，才能推进游标。
     if mt5_ctx is not None and getattr(mt5_ctx, "evidence_path", None) and ndjson_all_committed:
         if hasattr(mt5_ctx, "set_evidence_offset"):
             mt5_ctx.set_evidence_offset(batch_id, ndjson_new_off)
@@ -470,6 +533,8 @@ def reconcile_batch_with_mt5(db, repo, batch_id: str, terminal_id: str,
             "closed": len(closed_tickets), "mappings_closed": wb,
             "attributed_any": attributed_any,
             "ndjson_rejected": len(ndjson_rejected),
+            "ndjson_rejection_audit_persisted": rejection_audit_ok,
+            "ndjson_rejection_audit_path": rejection_audit_path,
             "wal_complete": wal_complete}
 
 
